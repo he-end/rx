@@ -253,6 +253,7 @@ func validatePattern(pattern string) error {
 	}
 
 	segments := strings.Split(pattern[1:], "/")
+	seen := make(map[string]struct{}, 2)
 	for i, seg := range segments {
 		if seg == "" {
 			if i == len(segments)-1 {
@@ -266,6 +267,9 @@ func validatePattern(pattern string) error {
 			if !validName(name) {
 				return &InvalidPatternError{Pattern: pattern, Reason: fmt.Sprintf("invalid wildcard name %q", name)}
 			}
+			if err := claimWildcardName(pattern, seen, name); err != nil {
+				return err
+			}
 		case '*':
 			if i != len(segments)-1 {
 				return &InvalidPatternError{Pattern: pattern, Reason: "catch-all must be the last segment"}
@@ -274,12 +278,28 @@ func validatePattern(pattern string) error {
 			if !validName(name) {
 				return &InvalidPatternError{Pattern: pattern, Reason: fmt.Sprintf("invalid wildcard name %q", name)}
 			}
+			if err := claimWildcardName(pattern, seen, name); err != nil {
+				return err
+			}
 		default:
 			if strings.ContainsAny(seg, ":*") {
 				return &InvalidPatternError{Pattern: pattern, Reason: "wildcards must start a segment"}
 			}
 		}
 	}
+	return nil
+}
+
+// claimWildcardName records name as claimed by pattern, rejecting duplicates
+// that differ only by ASCII case. Params.Lookup matches keys case-insensitively,
+// so "/:id/:ID" would otherwise capture two values under one key and let
+// Params.Get and Request.PathValue disagree about which one is authoritative.
+func claimWildcardName(pattern string, seen map[string]struct{}, name string) error {
+	key := asciiLower(name)
+	if _, dup := seen[key]; dup {
+		return &InvalidPatternError{Pattern: pattern, Reason: fmt.Sprintf("duplicate wildcard name %q", name)}
+	}
+	seen[key] = struct{}{}
 	return nil
 }
 

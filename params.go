@@ -15,6 +15,21 @@ type Params struct {
 	list []Param
 }
 
+// Reset emty slice without throwing memory capacity that have allocated.
+func (p *Params) Reset() {
+	p.list = p.list[:0]
+}
+
+// Clone returns an independent copy of Params safe for asynchronous use.
+func (p Params) Clone() Params {
+	if len(p.list) == 0 {
+		return Params{}
+	}
+	cp := make([]Param, len(p.list))
+	copy(cp, p.list)
+	return Params{list: cp}
+}
+
 // Len returns the number of captured wildcards.
 func (p Params) Len() int {
 	return len(p.list)
