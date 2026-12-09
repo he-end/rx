@@ -26,7 +26,7 @@ import (
 )
 
 // Middleware wraps an http.Handler.
-type Middleware = func(http.Handler) http.Handler
+type Middleware = func(next http.Handler) http.Handler
 
 type routeKey struct{}
 
