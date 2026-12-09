@@ -52,3 +52,18 @@ func ExampleWithParams() {
 	// Output:
 	// 42
 }
+
+func ExampleTree_Walk() {
+	tree := rx.New[string]()
+	tree.Add("/health", "ok")
+	tree.Add("/users/:id", "user")
+
+	tree.Walk(func(pattern, value string) bool {
+		fmt.Println(pattern, "->", value)
+		return true
+	})
+
+	// Output:
+	// /health -> ok
+	// /users/:id -> user
+}

@@ -89,6 +89,23 @@ func (t *Tree[T]) Lookup(path string) (Match[T], bool) {
 	return t.lookup(path)
 }
 
+// Walk calls fn for every registered pattern and value in the tree.
+// Iteration stops early if fn returns false.
+func (t *Tree[T]) Walk(fn func(pattern string, value T) bool) {
+	if fn == nil {
+		return
+	}
+	t.mu.RLock()
+	entries := collectEntries(t.root, nil)
+	t.mu.RUnlock()
+
+	for _, e := range entries {
+		if !fn(e.pattern, e.value) {
+			return
+		}
+	}
+}
+
 // Match is the result of a successful Lookup.
 type Match[T any] struct {
 	// Value is the value registered for Pattern.

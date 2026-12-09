@@ -300,3 +300,27 @@ func validName(name string) bool {
 	}
 	return true
 }
+
+type entry[T any] struct {
+	pattern string
+	value   T
+}
+
+func collectEntries[T any](n *node[T], out []entry[T]) []entry[T] {
+	if n == nil {
+		return out
+	}
+	if n.hasValue {
+		out = append(out, entry[T]{pattern: n.pattern, value: n.value})
+	}
+	for _, c := range n.children {
+		out = collectEntries(c, out)
+	}
+	if n.param != nil {
+		out = collectEntries(n.param, out)
+	}
+	if n.catchAll != nil {
+		out = collectEntries(n.catchAll, out)
+	}
+	return out
+}

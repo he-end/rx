@@ -582,6 +582,72 @@ func TestConcurrentAccess(t *testing.T) {
 	wg.Wait()
 }
 
+func TestTreeWalk(t *testing.T) {
+	t.Run("empty tree", func(t *testing.T) {
+		var tr rx.Tree[int]
+		tr.Walk(nil)
+
+		count := 0
+		tr.Walk(func(string, int) bool {
+			count++
+			return true
+		})
+		if count != 0 {
+			t.Fatalf("walked %d entries on empty tree, want 0", count)
+		}
+	})
+
+	t.Run("static param catchAll and early stop", func(t *testing.T) {
+		tr := rx.New[string]()
+		want := map[string]string{
+			"/":            "root",
+			"/health":      "health",
+			"/users":       "users",
+			"/users/:id":   "user",
+			"/files/*path": "files",
+		}
+		for p, v := range want {
+			mustAdd(t, tr, p, v)
+		}
+
+		got := make(map[string]string)
+		tr.Walk(func(pattern, value string) bool {
+			got[pattern] = value
+			return true
+		})
+		if !equalMap(got, want) {
+			t.Fatalf("Walk = %v, want %v", got, want)
+		}
+
+		visited := 0
+		tr.Walk(func(string, string) bool {
+			visited++
+			return visited < 2
+		})
+		if visited != 2 {
+			t.Fatalf("early stop visited = %d, want 2", visited)
+		}
+	})
+
+	t.Run("write during walk does not deadlock", func(t *testing.T) {
+		tr := rx.New[int]()
+		mustAdd(t, tr, "/a", 1)
+		mustAdd(t, tr, "/b", 2)
+
+		tr.Walk(func(pattern string, v int) bool {
+			tr.Set(pattern, v*10)
+			return true
+		})
+
+		if m, ok := tr.Lookup("/a"); !ok || m.Value != 10 {
+			t.Fatalf("Lookup(/a) = %v, %v; want 10, true", m.Value, ok)
+		}
+		if m, ok := tr.Lookup("/b"); !ok || m.Value != 20 {
+			t.Fatalf("Lookup(/b) = %v, %v; want 20, true", m.Value, ok)
+		}
+	})
+}
+
 func equalMap(a, b map[string]string) bool {
 	if len(a) != len(b) {
 		return false

@@ -34,9 +34,10 @@ type routeKey struct{}
 // per method and pattern. It is safe for concurrent use. The zero value is
 // ready to use with default behavior; prefer New when configuring options.
 type Router struct {
-	mu       sync.RWMutex
-	trees    map[string]*rx.Tree[http.Handler]
-	treeOpts []rx.Option
+	mu           sync.RWMutex
+	trees        map[string]*rx.Tree[http.Handler]
+	treeOpts     []rx.Option
+	mountTargets []*Group
 
 	chainMu sync.RWMutex
 	chain   http.Handler
@@ -140,7 +141,6 @@ func (r *Router) Handle(method, pattern string, h http.Handler) {
 	}
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.trees == nil {
 		r.trees = make(map[string]*rx.Tree[http.Handler])
 	}
@@ -149,7 +149,19 @@ func (r *Router) Handle(method, pattern string, h http.Handler) {
 		t = rx.New[http.Handler](r.treeOpts...)
 		r.trees[method] = t
 	}
-	t.Add(pattern, h)
+	if err := t.TryAdd(pattern, h); err != nil {
+		r.mu.Unlock()
+		panic(err)
+	}
+	targets := append([]*Group(nil), r.mountTargets...)
+	r.mu.Unlock()
+
+	if len(targets) > 0 {
+		wrapped := r.liveHandler(h)
+		for _, g := range targets {
+			g.Handle(method, pattern, wrapped)
+		}
+	}
 }
 
 // HandleFunc registers h for method and pattern.
@@ -195,6 +207,34 @@ func (r *Router) OPTIONS(pattern string, h http.HandlerFunc) {
 	r.HandleFunc(http.MethodOptions, pattern, h)
 }
 
+// Group creates a route group sharing prefix and optional middleware.
+// Pass an empty prefix ("") for a middleware-only group.
+func (r *Router) Group(prefix string, mw ...Middleware) *Group {
+	return (&Group{router: r}).Group(prefix, mw...)
+}
+
+// With creates a middleware-only group with no path prefix.
+func (r *Router) With(mw ...Middleware) *Group {
+	return r.Group("", mw...)
+}
+
+// Mount mounts sub onto r under prefix. Existing and subsequently registered
+// routes on sub are propagated to r, and both r's and sub's middleware chains run
+// post-routing.
+func (r *Router) Mount(prefix string, sub *Router) {
+	r.Group(prefix).Mount(sub)
+}
+
+// AddGroup mounts each standalone group (created with NewGroup) onto r.
+func (r *Router) AddGroup(groups ...*Group) {
+	r.Group("").AddGroup(groups...)
+}
+
+// AddRoutes registers each route in routes onto r.
+func (r *Router) AddRoutes(routes ...Route) {
+	registerRoutes(routes, r.Handle)
+}
+
 // ServeHTTP implements http.Handler.
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if req.URL == nil {
@@ -234,13 +274,23 @@ func (r *Router) serve(w http.ResponseWriter, req *http.Request, m rx.Match[http
 		req.SetPathValue(p.Key, p.Value)
 	}
 
+	r.serveChain(w, req, m.Value)
+}
+
+func (r *Router) serveChain(w http.ResponseWriter, req *http.Request, h http.Handler) {
 	chain := r.handlerChain()
 	if chain == nil {
-		m.Value.ServeHTTP(w, req)
+		h.ServeHTTP(w, req)
 		return
 	}
-	req = req.WithContext(context.WithValue(req.Context(), routeKey{}, m.Value))
+	req = req.WithContext(context.WithValue(req.Context(), routeKey{}, h))
 	chain.ServeHTTP(w, req)
+}
+
+func (r *Router) liveHandler(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		r.serveChain(w, req, h)
+	})
 }
 
 func cleanPath(p string) string {

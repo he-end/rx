@@ -49,3 +49,43 @@ func BenchmarkRouterUncleanPath(b *testing.B) {
 		r.ServeHTTP(rec, req)
 	}
 }
+
+func BenchmarkRouterGroup(b *testing.B) {
+	r := router.New()
+	api := r.Group("/api/v1", func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			next.ServeHTTP(w, req)
+		})
+	})
+	api.GET("/users/:id", func(w http.ResponseWriter, _ *http.Request) {})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/users/42", nil)
+	rec := httptest.NewRecorder()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		r.ServeHTTP(rec, req)
+	}
+}
+
+func BenchmarkRouterMount(b *testing.B) {
+	mainAPI := router.New()
+	sub := router.New()
+	sub.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			next.ServeHTTP(w, req)
+		})
+	})
+	mainAPI.Mount("/api/v1", sub)
+	sub.GET("/users/:id", func(w http.ResponseWriter, _ *http.Request) {})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/users/42", nil)
+	rec := httptest.NewRecorder()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		mainAPI.ServeHTTP(rec, req)
+	}
+}

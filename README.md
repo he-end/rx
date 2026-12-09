@@ -96,6 +96,10 @@ tree.Add("/users/:id", v)    // panics on invalid/conflicting/duplicate patterns
 tree.TrySet("/users/:id", v) // insert or replace, returns error
 tree.Set("/users/:id", v)    // insert or replace, panics on invalid/conflicting patterns
 
+tree.Walk(func(pattern string, v any) bool {
+	return true // return false to stop early
+})
+
 m, ok := tree.Lookup("/users/42")
 // m.Value, m.Params, m.Pattern
 ```
@@ -174,6 +178,36 @@ Router behavior:
 - Options: `WithNotFound`, `WithMethodNotAllowed`, `WithTreeOptions`,
   `WithoutAutoOptions`, `WithoutHeadFallback`, `WithoutPathCleaning`.
 
+### Grouping, Mounting, and Bulk Routes
+
+- **Prefix & middleware groups:** `r.Group("/api", mw...)`, `g.Group("/v1", mw...)`,
+  `r.With(mw...)` / `g.With(mw...)` (middleware-only group with no path prefix),
+  and `g.Use(mw...)` (applies to routes registered afterward on `g`). Group
+  middleware runs post-routing after `Router.Use`.
+- **Live sub-router mount:** `r.Mount("/api", sub)` and `g.Mount(sub)` propagate
+  existing and subsequently registered routes on `sub` (along with `sub.Use`
+  middleware) into the parent router, keeping `req.PathValue` and `req.Pattern`
+  available in parent middleware.
+- **Standalone groups:** `router.NewGroup("/users", mw...)` creates a
+  standalone `*Group` that can be attached live to a `*Router` or another
+  `*Group` via `AddGroup(groups...)`.
+- **Struct-based bulk registration:** `r.AddRoutes(routes...)` and
+  `g.AddRoutes(routes...)` accept `router.Route{Method, Pattern, Handler, Middleware}`.
+
+```go
+mainAPI := router.New()
+users := router.New()
+mainAPI.Mount("/api", users) // live: works before or after routes and Use()
+
+mainAPI.Use(authMiddleware) // req.PathValue("id") is available here
+users.GET("/users/:id", getUser)
+
+// Standalone group attached to a router or another group:
+admin := router.NewGroup("/admin", adminOnly)
+admin.GET("/stats", getStats)
+mainAPI.Group("/v1").AddGroup(admin)
+```
+
 ## Behavior notes
 
 - `WithCaseInsensitive` is ASCII-only. Wildcard keys are stored lowercased;
@@ -191,20 +225,23 @@ Router behavior:
 
 ## Performance
 
-Go 1.27.4, AMD Ryzen 7 5825U (`go test -run=^$ -bench=. -benchmem ./...`):
+Go 1.27.4, AMD Ryzen 7 5825U (`go test -run=^$ -bench=. -benchmem . ./router`):
 
 | Benchmark | Time | Allocs |
 | --- | --- | --- |
-| Static lookup, 100 routes (`Tree`) | ~82 ns/op | 0 |
+| Static lookup, 100 routes (`Tree`) | ~72 ns/op | 0 |
 | `map[string]string` lookup, 100 keys | ~10 ns/op | 0 |
-| Param route (`Tree`) | ~79 ns/op | 1 |
-| Catch-all route (`Tree`) | ~100 ns/op | 2 |
-| Backtracking (static vs param, `Tree`) | ~60 ns/op | 0 |
+| Param route (`Tree`) | ~75 ns/op | 1 |
+| Catch-all route (`Tree`) | ~96 ns/op | 2 |
+| Backtracking (static vs param, `Tree`) | ~59 ns/op | 0 |
 | Parallel static lookup (`Tree`) | ~40 ns/op | 0 |
-| Deep static path (40 segments, `Tree`) | ~42 ns/op | 0 |
-| `Router.ServeHTTP` static route | ~240 ns/op | 3 |
-| `Router.ServeHTTP` param route | ~497 ns/op | 8 |
-| `Router.ServeHTTP` unclean path (`..`, `//`) | ~554 ns/op | 10 |
+| Deep static path (40 segments, `Tree`) | ~40 ns/op | 0 |
+| Walk, 100 routes (`Tree`) | ~3061 ns/op | 8 |
+| `Router.ServeHTTP` static route | ~245 ns/op | 3 |
+| `Router.ServeHTTP` param route | ~476 ns/op | 8 |
+| `Router.ServeHTTP` unclean path (`..`, `//`) | ~556 ns/op | 10 |
+| `Router.ServeHTTP` group + middleware (param) | ~490 ns/op | 8 |
+| `Router.ServeHTTP` mounted sub-router + middleware (param) | ~697 ns/op | 10 |
 
 The tree pays a small constant cost for wildcard support and internal locking;
 a plain map remains faster when every route is static and exact. `Router`
@@ -213,7 +250,7 @@ path cleaning when the request path needs normalization.
 
 ## Roadmap
 
-- `Remove`, `Walk`, `Clone`, `Len`.
+- `Remove`, `Clone`, `Len`.
 - Regex-constrained params.
 - Redirect helpers for trailing slashes and fixed paths.
 

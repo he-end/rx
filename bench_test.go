@@ -99,3 +99,12 @@ func BenchmarkTreeDeepStatic(b *testing.B) {
 		tr.Lookup(pattern)
 	}
 }
+
+func BenchmarkTreeWalk(b *testing.B) {
+	tr := benchTree(b, manyStatic(100))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tr.Walk(func(string, string) bool { return true })
+	}
+}
