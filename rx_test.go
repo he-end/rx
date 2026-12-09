@@ -3,6 +3,7 @@ package rx_test
 import (
 	"context"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -299,12 +300,39 @@ func TestInvalidPatternPanics(t *testing.T) {
 		"/a#b",
 		"/a/:bad name",
 		"/a/::id",
+		"/orgs/:id/users/:id",
+		"/orgs/:id/users/:ID",
+		"/:id/*id",
+		"/:id/*ID",
 	}
 	for _, pattern := range invalid {
 		tr := rx.New[int]()
 		got := recovered(t, func() { tr.Add(pattern, 1) })
 		if _, ok := got.(*rx.InvalidPatternError); !ok {
 			t.Fatalf("Add(%q) panic = %T, want *rx.InvalidPatternError", pattern, got)
+		}
+	}
+}
+
+func TestDuplicateWildcardNamesRejected(t *testing.T) {
+	patterns := []string{
+		"/orgs/:id/users/:id",
+		"/orgs/:id/users/:ID",
+		"/:id/*id",
+		"/:id/*ID",
+	}
+	for _, pattern := range patterns {
+		tr := rx.New[int]()
+		err := tr.TryAdd(pattern, 1)
+		if err == nil {
+			t.Fatalf("TryAdd(%q): expected error", pattern)
+		}
+		ipe, ok := err.(*rx.InvalidPatternError)
+		if !ok {
+			t.Fatalf("TryAdd(%q) error = %T, want *rx.InvalidPatternError", pattern, err)
+		}
+		if !strings.Contains(ipe.Reason, "duplicate wildcard name") {
+			t.Fatalf("TryAdd(%q) reason = %q", pattern, ipe.Reason)
 		}
 	}
 }
@@ -646,6 +674,351 @@ func TestTreeWalk(t *testing.T) {
 			t.Fatalf("Lookup(/b) = %v, %v; want 20, true", m.Value, ok)
 		}
 	})
+}
+
+func TestCascadingBacktracking(t *testing.T) {
+	tr := rx.New[string]()
+	routes := []string{
+		"/a/b/c/d/e",
+		"/a/b/c/:x/f",
+		"/a/b/:y/z/w",
+		"/a/:p/:q/:r/end",
+		"/*root",
+	}
+	for _, r := range routes {
+		mustAdd(t, tr, r, r)
+	}
+
+	cases := []struct {
+		path       string
+		wantPat    string
+		wantParams map[string]string
+	}{
+		{
+			path:       "/a/b/c/d/e",
+			wantPat:    "/a/b/c/d/e",
+			wantParams: nil,
+		},
+		{
+			path:       "/a/b/c/d/f",
+			wantPat:    "/a/b/c/:x/f",
+			wantParams: map[string]string{"x": "d"},
+		},
+		{
+			path:       "/a/b/c/z/w",
+			wantPat:    "/a/b/:y/z/w",
+			wantParams: map[string]string{"y": "c"},
+		},
+		{
+			path:       "/a/b/c/d/end",
+			wantPat:    "/a/:p/:q/:r/end",
+			wantParams: map[string]string{"p": "b", "q": "c", "r": "d"},
+		},
+		{
+			// Backtracks from /a/b/c/d/, /a/b/c/:x/, /a/b/:y/, and /a/:p/:q/:r/
+			// into /*root without leaking any partial params from failed branches.
+			path:       "/a/b/c/d/miss",
+			wantPat:    "/*root",
+			wantParams: map[string]string{"root": "/a/b/c/d/miss"},
+		},
+		{
+			path:       "/other/b/c/d/miss",
+			wantPat:    "/*root",
+			wantParams: map[string]string{"root": "/other/b/c/d/miss"},
+		},
+	}
+
+	for _, tc := range cases {
+		m, ok := tr.Lookup(tc.path)
+		if !ok {
+			t.Fatalf("Lookup(%q): expected match", tc.path)
+		}
+		if m.Pattern != tc.wantPat {
+			t.Fatalf("Lookup(%q).Pattern = %q, want %q", tc.path, m.Pattern, tc.wantPat)
+		}
+		if !equalMap(m.Params.Map(), tc.wantParams) {
+			t.Fatalf("Lookup(%q).Params = %v, want %v", tc.path, m.Params.Map(), tc.wantParams)
+		}
+	}
+}
+
+func TestDeepBacktrackingNoLeak(t *testing.T) {
+	tr := rx.New[string]()
+	mustAdd(t, tr, "/v1/s1/s2/s3/s4/s5/exact", "exact")
+	mustAdd(t, tr, "/v1/s1/:p2/s3/:p4/s5/other", "partial")
+	mustAdd(t, tr, "/v1/:a/:b/:c/:d/:e/:f/:g/:h/target", "deep-param")
+	mustAdd(t, tr, "/*rest", "catch")
+
+	// Fails inside 8-param branch on the final segment; must backtrack cleanly to /*rest
+	// with only "rest" in Params.
+	m, ok := tr.Lookup("/v1/s1/s2/s3/s4/s5/s6/s7/s8/miss")
+	if !ok || m.Value != "catch" {
+		t.Fatalf("Lookup miss = %q, %v; want catch, true", m.Value, ok)
+	}
+	if m.Params.Len() != 1 || m.Params.Get("rest") != "/v1/s1/s2/s3/s4/s5/s6/s7/s8/miss" {
+		t.Fatalf("leaked or wrong params after deep backtrack: %+v", m.Params.List())
+	}
+
+	m, ok = tr.Lookup("/v1/s1/s2/s3/s4/s5/s6/s7/s8/target")
+	if !ok || m.Value != "deep-param" || m.Params.Len() != 8 {
+		t.Fatalf("Lookup deep-param = %+v, %v", m, ok)
+	}
+}
+
+func TestPrefixSplitPreservesWildcards(t *testing.T) {
+	tr := rx.New[string]()
+	mustAdd(t, tr, "/users/:id", "user-param")
+	mustAdd(t, tr, "/use", "use")
+	mustAdd(t, tr, "/user", "user")
+	mustAdd(t, tr, "/u", "u")
+
+	mustAdd(t, tr, "/files/*path", "files-catch")
+	mustAdd(t, tr, "/file", "file")
+	mustAdd(t, tr, "/fi/:id", "fi-param")
+	mustAdd(t, tr, "/f/*other", "f-catch")
+
+	checks := []struct {
+		path string
+		want string
+		key  string
+		val  string
+	}{
+		{"/users/42", "user-param", "id", "42"},
+		{"/use", "use", "", ""},
+		{"/user", "user", "", ""},
+		{"/u", "u", "", ""},
+		{"/files/a/b", "files-catch", "path", "/a/b"},
+		{"/file", "file", "", ""},
+		{"/fi/99", "fi-param", "id", "99"},
+		{"/f/x", "f-catch", "other", "/x"},
+	}
+	for _, tc := range checks {
+		m, ok := tr.Lookup(tc.path)
+		if !ok || m.Value != tc.want {
+			t.Fatalf("Lookup(%q) = %q, %v; want %q, true", tc.path, m.Value, ok, tc.want)
+		}
+		if tc.key != "" && m.Params.Get(tc.key) != tc.val {
+			t.Fatalf("Lookup(%q) param %q = %q, want %q", tc.path, tc.key, m.Params.Get(tc.key), tc.val)
+		}
+	}
+}
+
+func TestInsertionOrderIndependence(t *testing.T) {
+	forward := []string{
+		"/", "/a", "/ab", "/abc", "/a/:id", "/a/:id/detail",
+		"/a/fixed", "/a/fixed/*rest", "/b/*all",
+	}
+	reverse := make([]string, len(forward))
+	for i := range forward {
+		reverse[i] = forward[len(forward)-1-i]
+	}
+
+	build := func(patterns []string) *rx.Tree[string] {
+		tr := rx.New[string]()
+		for _, p := range patterns {
+			mustAdd(t, tr, p, p)
+		}
+		return tr
+	}
+
+	t1, t2 := build(forward), build(reverse)
+	probes := []string{
+		"/", "/a", "/ab", "/abc", "/a/123", "/a/123/detail",
+		"/a/fixed", "/a/fixed/x/y", "/a/fixed/detail", "/b/", "/b/x", "/missing",
+	}
+	for _, probe := range probes {
+		m1, ok1 := t1.Lookup(probe)
+		m2, ok2 := t2.Lookup(probe)
+		if ok1 != ok2 || m1.Value != m2.Value || !equalMap(m1.Params.Map(), m2.Params.Map()) {
+			t.Fatalf("order mismatch for %q: (%+v, %v) vs (%+v, %v)", probe, m1, ok1, m2, ok2)
+		}
+	}
+}
+
+func TestWorstCaseScaleAndLongPaths(t *testing.T) {
+	tr := rx.New[int]()
+	const count = 3000
+	for i := 0; i < count; i++ {
+		mustAdd(t, tr, "/svc/v1/item-"+strconv.Itoa(i)+"/:id", i)
+	}
+	mustAdd(t, tr, "/svc/*fallback", -1)
+
+	for _, idx := range []int{0, 1, 1499, 2999} {
+		path := "/svc/v1/item-" + strconv.Itoa(idx) + "/abc"
+		m, ok := tr.Lookup(path)
+		if !ok || m.Value != idx || m.Params.Get("id") != "abc" {
+			t.Fatalf("Lookup(%q) = %+v, %v", path, m, ok)
+		}
+	}
+
+	// Huge 10KB single-segment path into param and miss.
+	buf := make([]byte, 10<<10)
+	for i := range buf {
+		buf[i] = 'a'
+	}
+	hugeVal := string(buf)
+	m, ok := tr.Lookup("/svc/v1/item-42/" + hugeVal)
+	if !ok || m.Value != 42 || len(m.Params.Get("id")) != len(hugeVal) {
+		t.Fatalf("huge param lookup failed: ok=%v len=%d", ok, len(m.Params.Get("id")))
+	}
+
+	// Huge non-matching static path falls back cleanly without panic.
+	m, ok = tr.Lookup("/svc/" + hugeVal)
+	if !ok || m.Value != -1 {
+		t.Fatalf("huge fallback = %+v, %v; want -1, true", m, ok)
+	}
+}
+
+func TestWildcardEdgeCasesAndLiterals(t *testing.T) {
+	tr := rx.New[string]()
+	mustAdd(t, tr, "/users/:user_id-1.0", "param")
+	mustAdd(t, tr, "/files/*sub.path_v2", "catch")
+
+	// Literal ':' and '*' inside lookup path values are captured verbatim.
+	m, ok := tr.Lookup("/users/:123*456")
+	if !ok || m.Params.Get("user_id-1.0") != ":123*456" {
+		t.Fatalf("literal wildcard chars lookup = %+v, %v", m, ok)
+	}
+
+	// Query-like and fragment-like strings in Lookup never panic.
+	for _, p := range []string{"/users/42?a=1", "/users/42#top", "//", "/\x00"} {
+		_ = func() bool {
+			_, ok := tr.Lookup(p)
+			return ok
+		}()
+	}
+
+	// Invalid wildcard names containing disallowed symbols or non-ASCII must error.
+	for _, bad := range []string{"/u/:bad$name", "/u/:bad@name", "/u/:é", "/u/*bad$"} {
+		if err := tr.TryAdd(bad, "x"); err == nil {
+			t.Fatalf("TryAdd(%q) unexpectedly succeeded", bad)
+		}
+	}
+}
+
+func TestCombinedOptionsCaseAndTrailingSlash(t *testing.T) {
+	tr := rx.New[string](rx.WithCaseInsensitive(), rx.WithIgnoreTrailingSlash(), nil)
+	mustAdd(t, tr, "/Users/:ID/", "detail")
+	mustAdd(t, tr, "/Kafé/:Nama", "cafe")
+	mustAdd(t, tr, "/Files/*Path", "files")
+
+	for _, p := range []string{"/users/AbC", "/USERS/AbC/"} {
+		m, ok := tr.Lookup(p)
+		if !ok || m.Value != "detail" {
+			t.Fatalf("Lookup(%q) = %+v, %v", p, m, ok)
+		}
+		if m.Params.Get("ID") != "AbC" || m.Params.Get("id") != "AbC" {
+			t.Fatalf("Lookup(%q) param casing lost: %q", p, m.Params.Get("ID"))
+		}
+		if m.Pattern != "/Users/:ID/" {
+			t.Fatalf("Lookup(%q) pattern = %q", p, m.Pattern)
+		}
+	}
+
+	// Non-ASCII UTF-8 segments must not be corrupted by ASCII case-folding.
+	if m, ok := tr.Lookup("/kafé/Éric"); !ok || m.Params.Get("nama") != "Éric" {
+		t.Fatalf("unicode case-insensitive lookup = %+v, %v", m, ok)
+	}
+	if _, ok := tr.Lookup("/KAFÉ/Éric"); ok {
+		t.Fatal("case-insensitivity must be ASCII-only, not fold É->é")
+	}
+
+	// WithIgnoreTrailingSlash trims trailing slash before matching catch-all,
+	// so "/files/" normalizes to "/files" (no match) while "/files/a/b/" becomes "/files/a/b".
+	if _, ok := tr.Lookup("/files/"); ok {
+		t.Fatal("Lookup(/files/) must not match /Files/*Path when trailing slash is ignored")
+	}
+	if m, ok := tr.Lookup("/FILES/a/b/"); !ok || m.Params.Get("path") != "/a/b" {
+		t.Fatalf("Lookup(/FILES/a/b/) = %+v, %v", m, ok)
+	}
+	if _, ok := tr.Lookup("//"); ok {
+		t.Fatal("Lookup(//) must not match")
+	}
+}
+
+func TestParamsCloneAndReset(t *testing.T) {
+	tr := rx.New[string]()
+	mustAdd(t, tr, "/a/:x/:y", "v")
+	m, ok := tr.Lookup("/a/one/two")
+	if !ok {
+		t.Fatal("expected match")
+	}
+
+	cloned := m.Params.Clone()
+	m.Params.Reset()
+
+	if m.Params.Len() != 0 || m.Params.Get("x") != "" || m.Params.Has("x") || m.Params.Map() != nil {
+		t.Fatalf("Reset did not clear Params: %+v", m.Params.List())
+	}
+	if cloned.Len() != 2 || cloned.Get("x") != "one" || cloned.Get("y") != "two" {
+		t.Fatalf("Clone affected by Reset: %+v", cloned.List())
+	}
+
+	var empty rx.Params
+	if empty.Clone().Len() != 0 {
+		t.Fatal("empty Clone should be empty")
+	}
+}
+
+func TestErrorFormattingAndTrySetConflict(t *testing.T) {
+	tr := rx.New[int]()
+	mustAdd(t, tr, "/u/:id", 1)
+
+	if err := tr.TrySet("/u/:other", 2); err == nil {
+		t.Fatal("expected conflict error from TrySet")
+	} else {
+		ce, ok := err.(*rx.ConflictError)
+		if !ok || ce.Error() == "" {
+			t.Fatalf("unexpected conflict error: %T %v", err, err)
+		}
+	}
+
+	if err := tr.TryAdd("/u/:id", 2); err == nil {
+		t.Fatal("expected duplicate error")
+	} else if de, ok := err.(*rx.DuplicateError); !ok || de.Error() == "" {
+		t.Fatalf("unexpected duplicate error: %T %v", err, err)
+	}
+
+	if err := tr.TrySet("bad", 2); err == nil {
+		t.Fatal("expected invalid pattern error")
+	} else if ipe, ok := err.(*rx.InvalidPatternError); !ok || ipe.Error() == "" {
+		t.Fatalf("unexpected invalid pattern error: %T %v", err, err)
+	}
+
+	recovered(t, func() { tr.Set("/u/:other", 2) })
+}
+
+func TestConcurrentReadWriteWalk(t *testing.T) {
+	tr := rx.New[int]()
+	for i := 0; i < 40; i++ {
+		mustAdd(t, tr, "/base/"+strconv.Itoa(i)+"/:id", i)
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 300; i++ {
+				if m, ok := tr.Lookup("/base/" + strconv.Itoa(i%40) + "/val"); !ok || m.Value != i%40 {
+					t.Errorf("Lookup failed: ok=%v val=%v", ok, m.Value)
+					return
+				}
+				if i%50 == 0 {
+					tr.Walk(func(string, int) bool { return i%100 != 0 })
+				}
+			}
+		}(g)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 40; i < 120; i++ {
+			_ = tr.TryAdd("/dynamic/"+strconv.Itoa(i)+"/:id", i)
+			tr.Set("/base/"+strconv.Itoa(i%40)+"/:id", i%40)
+		}
+	}()
+	wg.Wait()
 }
 
 func equalMap(a, b map[string]string) bool {

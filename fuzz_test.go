@@ -59,3 +59,36 @@ func FuzzStaticEquivalence(f *testing.F) {
 		}
 	})
 }
+
+// FuzzOptionsAndSet fuzzes Tree with both options enabled, TrySet replacements,
+// wildcard routes, and Walk to ensure no panics or inconsistent matches occur.
+func FuzzOptionsAndSet(f *testing.F) {
+	f.Add("/Users/:id", "/users/42", true, true)
+	f.Add("/files/*path", "/FILES/a/b/", false, true)
+	f.Add("/a/:x/:y", "/a/1/2", true, false)
+	f.Add("/", "/", true, true)
+	f.Add("/*all", "//", false, false)
+
+	f.Fuzz(func(t *testing.T, pattern, lookup string, ci, its bool) {
+		var opts []rx.Option
+		if ci {
+			opts = append(opts, rx.WithCaseInsensitive())
+		}
+		if its {
+			opts = append(opts, rx.WithIgnoreTrailingSlash())
+		}
+		tr := rx.New[int](opts...)
+		if err := tr.TryAdd(pattern, 1); err == nil {
+			if err := tr.TrySet(pattern, 2); err != nil {
+				t.Fatalf("TrySet(%q) failed after TryAdd succeeded: %v", pattern, err)
+			}
+		}
+		if m, ok := tr.Lookup(lookup); ok {
+			if m.Value != 2 {
+				t.Fatalf("Lookup(%q).Value = %d, want 2", lookup, m.Value)
+			}
+			_ = m.Params.Clone().Map()
+		}
+		tr.Walk(func(string, int) bool { return true })
+	})
+}
