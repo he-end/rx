@@ -83,8 +83,10 @@ Rules:
 - Patterns must start with `/`, must not contain a query or fragment, and must
   not contain empty segments (`//`).
 - Lookup never panics. Invalid patterns, wildcard name conflicts
-  (`/u/:id` vs `/u/:name`), and overlapping `:param` / `*catchAll` panic at
-  registration time. Duplicate patterns panic in `Add`; `Set` replaces the value.
+  (`/u/:id` vs `/u/:name`), overlapping `:param` / `*catchAll`, and patterns that
+  capture the same wildcard name twice (`/orgs/:id/users/:id`, including
+  case-only differences such as `/:id/:ID`) panic at registration time.
+  Duplicate patterns panic in `Add`; `Set` replaces the value.
 
 ## API
 
@@ -168,13 +170,17 @@ Router behavior:
   in context via `rx.PatternFromContext(req.Context())`, so metrics and
   logging middleware can read the route template directly.
 - Request URL paths are cleaned before route matching (`..`, `.`, `//` are
-  resolved while preserving trailing slashes). Disable this with
-  `WithoutPathCleaning()`.
+  resolved while preserving trailing slashes). A non-canonical path receives a
+  `308` redirect to the cleaned path (query preserved) instead of being routed
+  directly, so reverse proxies and pre-routing ACLs that inspect the raw path
+  stay in sync with the route that would run. Paths containing ASCII control
+  characters or backslashes are rejected with `400`. Disable cleaning (the
+  safety check still applies) with `WithoutPathCleaning()`.
 - Middleware registered with `r.Use(...)` runs **post-routing**, so it can read
-  wildcards and `req.Pattern`, and it does **not** run for `404`, `405`, or
-  automatic `OPTIONS` responses. To run middleware for every request (such as
-  CORS, panic recovery, rate limiting, or full access logging), wrap the
-  router itself: `handler := globalMiddleware(r)`.
+  wildcards and `req.Pattern`, and it does **not** run for `404`, `405`,
+  automatic `OPTIONS`, or path-cleaning redirects. To run middleware for every
+  request (such as CORS, panic recovery, rate limiting, or full access logging),
+  wrap the router itself: `handler := globalMiddleware(r)`.
 - Options: `WithNotFound`, `WithMethodNotAllowed`, `WithTreeOptions`,
   `WithoutAutoOptions`, `WithoutHeadFallback`, `WithoutPathCleaning`.
 
@@ -215,10 +221,13 @@ mainAPI.Group("/v1").AddGroup(admin)
 - `WithIgnoreTrailingSlash` normalizes before matching, so `/users/` and
   `/users` are the same route. It also changes catch-all edges such as
   `/files/`, which becomes `/files`.
-- In `router.Router`, path cleaning is active by default (resolving `.`, `..`,
-  and `//` while preserving trailing slashes) for route matching and wildcard
-  extraction; `req.URL.Path` itself is not mutated. Pass
-  `router.WithoutPathCleaning()` if you need raw uncleaned path matching.
+- In `router.Router`, path cleaning is active by default. If the request path
+  is not canonical (`.`, `..`, or `//`), the router answers with
+  `308 Permanent Redirect` to the cleaned URL, preserving the query string;
+  `req.URL.Path` itself is not mutated. Paths containing ASCII control
+  characters (`0x00`-`0x1F`, `0x7F`) or backslashes are always rejected with
+  `400 Bad Request`. Pass `router.WithoutPathCleaning()` if you need raw
+  uncleaned path matching; routing then uses the raw path and never redirects.
 - A `Tree` must not be copied after first use (it contains a mutex).
 - Registration is normally done at startup. The internal `RWMutex` nevertheless
   makes concurrent `Lookup` and `Add`/`Set` calls safe.
@@ -231,22 +240,23 @@ Go 1.27.4, AMD Ryzen 7 5825U (`go test -run=^$ -bench=. -benchmem . ./router`):
 | --- | --- | --- |
 | Static lookup, 100 routes (`Tree`) | ~72 ns/op | 0 |
 | `map[string]string` lookup, 100 keys | ~10 ns/op | 0 |
-| Param route (`Tree`) | ~75 ns/op | 1 |
+| Param route (`Tree`) | ~76 ns/op | 1 |
 | Catch-all route (`Tree`) | ~96 ns/op | 2 |
-| Backtracking (static vs param, `Tree`) | ~59 ns/op | 0 |
-| Parallel static lookup (`Tree`) | ~40 ns/op | 0 |
-| Deep static path (40 segments, `Tree`) | ~40 ns/op | 0 |
-| Walk, 100 routes (`Tree`) | ~3061 ns/op | 8 |
-| `Router.ServeHTTP` static route | ~245 ns/op | 3 |
-| `Router.ServeHTTP` param route | ~476 ns/op | 8 |
-| `Router.ServeHTTP` unclean path (`..`, `//`) | ~556 ns/op | 10 |
-| `Router.ServeHTTP` group + middleware (param) | ~490 ns/op | 8 |
-| `Router.ServeHTTP` mounted sub-router + middleware (param) | ~697 ns/op | 10 |
+| Backtracking (static vs param, `Tree`) | ~58 ns/op | 0 |
+| Parallel static lookup (`Tree`) | ~39 ns/op | 0 |
+| Deep static path (40 segments, `Tree`) | ~39 ns/op | 0 |
+| Walk, 100 routes (`Tree`) | ~3173 ns/op | 8 |
+| `Router.ServeHTTP` static route | ~101 ns/op | 0 |
+| `Router.ServeHTTP` param route | ~297 ns/op | 3 |
+| `Router.ServeHTTP` unclean path (`..`, `//`) | ~380 ns/op | 5 |
+| `Router.ServeHTTP` group + middleware (param) | ~307 ns/op | 3 |
+| `Router.ServeHTTP` mounted sub-router + middleware (param) | ~539 ns/op | 5 |
 
 The tree pays a small constant cost for wildcard support and internal locking;
-a plain map remains faster when every route is static and exact. `Router`
-allocates for `req.WithContext` (pattern & params), `req.SetPathValue`, and
-path cleaning when the request path needs normalization.
+a plain map remains faster when every route is static and exact. `Router` uses
+a zero-allocation fast path for static routes without middleware, while
+parameterized, middleware-wrapped, and uncleaned requests allocate for captured
+params, `req.WithContext`, and path normalization.
 
 ## Roadmap
 
