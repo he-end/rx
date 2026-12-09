@@ -511,3 +511,99 @@ func TestGroupPanics(t *testing.T) {
 		expectPanic(t, func() { r.Group("no-leading-slash").GET("/x", writeString("x")) })
 	})
 }
+
+func TestMountCyclesAndDAG(t *testing.T) {
+	t.Run("3-hop cyclic mount panics", func(t *testing.T) {
+		a := router.New()
+		b := router.New()
+		c := router.New()
+		a.Mount("/b", b)
+		b.Mount("/c", c)
+		expectPanic(t, func() {
+			c.Mount("/a", a)
+		})
+	})
+
+	t.Run("diamond DAG mount succeeds without false cycle", func(t *testing.T) {
+		root := router.New()
+		a := router.New()
+		b := router.New()
+		shared := router.New()
+
+		shared.GET("/ping", writeString("pong"))
+		a.Mount("/s", shared)
+		b.Mount("/s", shared)
+		root.Mount("/a", a)
+		root.Mount("/b", b)
+
+		// Live route added to leaf after diamond mount propagates to both branches.
+		shared.GET("/items/:id", func(w http.ResponseWriter, req *http.Request) {
+			fmt.Fprint(w, req.PathValue("id"))
+		})
+
+		for _, p := range []string{"/a/s/ping", "/b/s/ping"} {
+			if rec := do(root, http.MethodGet, p); rec.Code != 200 || rec.Body.String() != "pong" {
+				t.Fatalf("GET %s = %d %q", p, rec.Code, rec.Body.String())
+			}
+		}
+		for _, p := range []string{"/a/s/items/7", "/b/s/items/7"} {
+			if rec := do(root, http.MethodGet, p); rec.Code != 200 || rec.Body.String() != "7" {
+				t.Fatalf("GET %s = %d %q", p, rec.Code, rec.Body.String())
+			}
+		}
+	})
+}
+
+func TestDeepNestingNilFiltersAndShortCircuit(t *testing.T) {
+	r := router.New()
+	var log []string
+
+	g := r.Group("/l1", nil, recordMW("l1", &log)).
+		Group("/l2", recordMW("l2", &log)).
+		Group("/l3").
+		With(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.PathValue("id") == "deny" {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				log = append(log, "allow")
+				next.ServeHTTP(w, req)
+			})
+		}).
+		Group("/l4", recordMW("l4", &log))
+
+	g.Use(nil)
+	g.AddRoutes(router.Route{
+		Method:     http.MethodGet,
+		Pattern:    "/items/:id",
+		Middleware: []router.Middleware{nil, recordMW("route", &log)},
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			log = append(log, "handler:"+req.PathValue("id"))
+			fmt.Fprint(w, req.PathValue("id"))
+		}),
+	})
+
+	// AddGroup with nil entries must ignore nil cleanly.
+	standalone := router.NewGroup("/extra")
+	standalone.GET("/ok", writeString("extra-ok"))
+	r.AddGroup(nil, standalone, nil)
+
+	rec := do(r, http.MethodGet, "/l1/l2/l3/l4/items/deny")
+	if rec.Code != http.StatusUnauthorized || strings.Join(log, ",") != "l1,l2" {
+		t.Fatalf("short-circuit = %d log=%v", rec.Code, log)
+	}
+
+	log = nil
+	rec = do(r, http.MethodGet, "/l1/l2/l3/l4/items/42")
+	if rec.Code != 200 || rec.Body.String() != "42" {
+		t.Fatalf("deep nested = %d %q", rec.Code, rec.Body.String())
+	}
+	if want := "l1,l2,allow,l4,route,handler:42"; strings.Join(log, ",") != want {
+		t.Fatalf("log = %v, want %s", log, want)
+	}
+
+	if rec := do(r, http.MethodGet, "/extra/ok"); rec.Code != 200 || rec.Body.String() != "extra-ok" {
+		t.Fatalf("AddGroup with nils = %d %q", rec.Code, rec.Body.String())
+	}
+}
