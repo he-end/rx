@@ -11,6 +11,10 @@
 //
 // Captured wildcards are available through Request.PathValue and through
 // rx.ParamsFromContext.
+//
+// By default, non-canonical request paths are answered with a 308 redirect to
+// the cleaned path instead of being routed directly, and paths containing ASCII
+// control characters or backslashes are rejected with 400. See WithoutPathCleaning.
 package router
 
 import (
@@ -83,7 +87,9 @@ func WithoutHeadFallback() Option {
 }
 
 // WithoutPathCleaning disables automatic cleaning of request URL paths
-// (such as resolving ".", "..", and "//") before route matching.
+// (such as resolving ".", "..", and "//") before route matching. Paths
+// containing ASCII control characters or backslashes are still rejected with
+// 400 Bad Request.
 func WithoutPathCleaning() Option {
 	return func(r *Router) { r.disablePathCleaning = true }
 }
@@ -236,14 +242,28 @@ func (r *Router) AddRoutes(routes ...Route) {
 }
 
 // ServeHTTP implements http.Handler.
+//
+// When path cleaning is enabled (the default), a request whose URL path is not
+// canonical (for example "/public/../admin" or "//admin") is answered with a
+// 308 redirect to the cleaned path instead of being routed directly. This keeps
+// pre-routing ACL checks and reverse proxies that inspect the raw path in sync
+// with the path the router actually matches. Paths containing ASCII control
+// characters or backslashes are rejected with 400 Bad Request.
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if req.URL == nil {
 		http.NotFound(w, req)
 		return
 	}
+	if hasUnsafePathChar(req.URL.Path) || hasUnsafePathChar(req.URL.RawPath) {
+		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+		return
+	}
 	lookupPath := req.URL.Path
 	if !r.disablePathCleaning {
-		lookupPath = cleanPath(lookupPath)
+		if clean := cleanPath(lookupPath); clean != lookupPath {
+			redirectCleanPath(w, req, clean)
+			return
+		}
 	}
 	if m, ok := r.lookup(req.Method, lookupPath); ok {
 		r.serve(w, req, m)
@@ -268,13 +288,21 @@ func (r *Router) serve(w http.ResponseWriter, req *http.Request, m rx.Match[http
 	if m.Params.Len() > 0 {
 		ctx = rx.WithParams(ctx, m.Params)
 	}
+	chain := r.handlerChain()
+	if chain != nil {
+		ctx = context.WithValue(ctx, routeKey{}, m.Value)
+	}
 	req = req.WithContext(ctx)
 	req.Pattern = m.Pattern
 	for _, p := range m.Params.List() {
 		req.SetPathValue(p.Key, p.Value)
 	}
 
-	r.serveChain(w, req, m.Value)
+	if chain == nil {
+		m.Value.ServeHTTP(w, req)
+		return
+	}
+	chain.ServeHTTP(w, req)
 }
 
 func (r *Router) serveChain(w http.ResponseWriter, req *http.Request, h http.Handler) {
@@ -291,6 +319,33 @@ func (r *Router) liveHandler(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		r.serveChain(w, req, h)
 	})
+}
+
+// redirectCleanPath answers req with a permanent redirect to the cleaned path,
+// preserving the query string. The redirect target is always relative so a
+// programmatically supplied URL.Host cannot turn it into an open redirect.
+func redirectCleanPath(w http.ResponseWriter, req *http.Request, clean string) {
+	u := *req.URL
+	u.Scheme = ""
+	u.Host = ""
+	u.Opaque = ""
+	u.Fragment = ""
+	u.Path = clean
+	u.RawPath = ""
+	http.Redirect(w, req, u.String(), http.StatusPermanentRedirect)
+}
+
+// hasUnsafePathChar reports whether p contains an ASCII control character or a
+// backslash. Control characters can smuggle NUL or line breaks into handlers,
+// and some backends treat "\" as a path separator, so both are rejected before
+// routing.
+func hasUnsafePathChar(p string) bool {
+	for i := 0; i < len(p); i++ {
+		if c := p[i]; c < 0x20 || c == 0x7f || c == '\\' {
+			return true
+		}
+	}
+	return false
 }
 
 func cleanPath(p string) string {
@@ -376,4 +431,17 @@ func (r *Router) serveNotFound(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	http.NotFound(w, req)
+}
+
+// CloneContext returns a detached copy of ctx carrying cloned route params
+// and pattern that are safe to retain across goroutines.
+func CloneContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	p := rx.ParamsFromContext(ctx)
+	if p.Len() == 0 {
+		return ctx
+	}
+	return rx.WithParams(ctx, p.Clone())
 }
