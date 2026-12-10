@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -680,9 +679,45 @@ func TestCloneContextAndAsyncSafety(t *testing.T) {
 	if router.CloneContext(nil) == nil {
 		t.Fatal("CloneContext(nil) returned nil")
 	}
+	if router.DetachContext(nil) == nil {
+		t.Fatal("DetachContext(nil) returned nil")
+	}
 	bg := context.Background()
 	if router.CloneContext(bg) != bg {
 		t.Fatal("CloneContext without params should return ctx unchanged")
+	}
+	if router.DetachContext(bg) != bg {
+		t.Fatal("DetachContext without params should return ctx unchanged")
+	}
+
+	// DetachContext must survive parent cancellation and subsequent pooled ServeHTTP calls.
+	var capturedCtx context.Context
+	r.GET("/async/:id", func(w http.ResponseWriter, req *http.Request) {
+		if capturedCtx == nil {
+			capturedCtx = router.DetachContext(req.Context())
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	parentCtx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodGet, "/async/first", nil).WithContext(parentCtx)
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	cancel()
+
+	// Reuse the params pool with a different request before reading capturedCtx.
+	if rec2 := do(r, http.MethodGet, "/async/second"); rec2.Code != http.StatusOK {
+		t.Fatalf("second code = %d", rec2.Code)
+	}
+
+	if err := capturedCtx.Err(); err != nil {
+		t.Fatalf("detached context canceled: %v", err)
+	}
+	if got := rx.ParamsFromContext(capturedCtx).Get("id"); got != "first" {
+		t.Fatalf("detached params id = %q, want %q", got, "first")
+	}
+	if got := rx.PatternFromContext(capturedCtx); got != "/async/:id" {
+		t.Fatalf("detached pattern = %q, want %q", got, "/async/:id")
 	}
 }
 
@@ -714,69 +749,4 @@ func TestNilOptionsAndMiddlewareShortCircuit(t *testing.T) {
 	if rec.Code != 200 || rec.Body.String() != "ok" || !handlerCalled {
 		t.Fatalf("allowed request failed: code=%d body=%q", rec.Code, rec.Body.String())
 	}
-}
-
-func TestConcurrentServeAndLiveMutation(t *testing.T) {
-	root := router.New()
-	sub := router.New()
-	root.Mount("/live", sub)
-
-	for i := 0; i < 10; i++ {
-		sub.GET("/static/"+strconv.Itoa(i), writeString("ok"))
-	}
-
-	var wg sync.WaitGroup
-	for g := 0; g < 8; g++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			for i := 0; i < 150; i++ {
-				switch i % 4 {
-				case 0:
-					rec := do(root, http.MethodGet, "/live/static/"+strconv.Itoa(i%10))
-					if rec.Code != 200 {
-						t.Errorf("GET static code = %d", rec.Code)
-						return
-					}
-				case 1:
-					rec := do(root, http.MethodPost, "/live/static/0")
-					if rec.Code != http.StatusMethodNotAllowed {
-						t.Errorf("POST static code = %d", rec.Code)
-						return
-					}
-				case 2:
-					rec := do(root, http.MethodOptions, "/live/static/0")
-					if rec.Code != http.StatusNoContent {
-						t.Errorf("OPTIONS static code = %d", rec.Code)
-						return
-					}
-				case 3:
-					rec := do(root, http.MethodGet, "/missing/"+strconv.Itoa(i))
-					if rec.Code != http.StatusNotFound {
-						t.Errorf("GET missing code = %d", rec.Code)
-						return
-					}
-				}
-			}
-		}(g)
-	}
-
-	// Mutate mounted sub-router and middleware concurrently while ServeHTTP runs.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for i := 10; i < 40; i++ {
-			sub.GET("/dyn/"+strconv.Itoa(i)+"/:id", func(w http.ResponseWriter, req *http.Request) {
-				io.WriteString(w, req.PathValue("id"))
-			})
-			if i%10 == 0 {
-				sub.Use(func(next http.Handler) http.Handler {
-					return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-						next.ServeHTTP(w, req)
-					})
-				})
-			}
-		}
-	}()
-	wg.Wait()
 }

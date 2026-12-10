@@ -1079,6 +1079,58 @@ func TestConcurrentReadWriteWalk(t *testing.T) {
 	wg.Wait()
 }
 
+func TestCanAddAndLookupInto(t *testing.T) {
+	tr := rx.New[string](rx.WithoutLocking())
+	mustAdd(t, tr, "/users/:id", "user")
+	mustAdd(t, tr, "/users/me", "me")
+	mustAdd(t, tr, "/files/*path", "files")
+
+	if err := tr.CanAdd("/users/:id/posts"); err != nil {
+		t.Fatalf("CanAdd valid pattern failed: %v", err)
+	}
+	// CanAdd must not mutate the tree.
+	if _, ok := tr.Lookup("/users/42/posts"); ok {
+		t.Fatal("CanAdd mutated tree")
+	}
+
+	for _, pat := range []string{"/users/:id", "/users/:other", "/users/*rest", "/files/:name", "invalid"} {
+		if err := tr.CanAdd(pat); err == nil {
+			t.Fatalf("CanAdd(%q) unexpectedly succeeded", pat)
+		}
+	}
+
+	var buf rx.Params
+	m, ok := tr.LookupInto("/users/42", &buf)
+	if !ok || m.Value != "user" || m.Params.Get("id") != "42" {
+		t.Fatalf("LookupInto param = %+v, %v", m, ok)
+	}
+	if buf.Len() != 1 {
+		t.Fatalf("buf.Len() = %d, want 1", buf.Len())
+	}
+
+	// Second call reuses buf capacity with zero allocations.
+	allocs := testing.AllocsPerRun(50, func() {
+		m, ok = tr.LookupInto("/users/99", &buf)
+		if !ok || m.Params.Get("id") != "99" {
+			t.Fatalf("unexpected match: %+v, %v", m, ok)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("LookupInto allocs = %v, want 0", allocs)
+	}
+
+	// Static match returns nil List() while keeping buf capacity.
+	m, ok = tr.LookupInto("/users/me", &buf)
+	if !ok || m.Value != "me" || m.Params.List() != nil {
+		t.Fatalf("LookupInto static = %+v, %v", m, ok)
+	}
+
+	buf.Reset()
+	if buf.Len() != 0 || len(buf.List()) != 0 {
+		t.Fatalf("Reset did not clear buf: %+v", buf.List())
+	}
+}
+
 func equalMap(a, b map[string]string) bool {
 	if len(a) != len(b) {
 		return false
