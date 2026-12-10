@@ -70,8 +70,9 @@ func (p Params) List() []Param {
 	return p.list
 }
 
-// Map returns the captured wildcards as a map. It returns nil when no
-// wildcards were captured.
+// Map returns the captured wildcards as a map keyed by the wildcard names as
+// written in the registered pattern. It returns nil when no wildcards were
+// captured.
 func (p Params) Map() map[string]string {
 	if len(p.list) == 0 {
 		return nil

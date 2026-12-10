@@ -24,16 +24,25 @@ type node[T any] struct {
 	value    T
 	hasValue bool
 	pattern  string
+	// names holds the wildcard names exactly as written in pattern. Node names
+	// are normalized for matching, but Params keys must keep the registration
+	// casing because Request.PathValue is case-sensitive.
+	names []string
 }
 
 // insertPattern walks path, creating static, param, and catch-all nodes as
-// needed, and stores value at the final node.
-func insertPattern[T any](root *node[T], path, pattern string, value T, replace bool) error {
+// needed, and stores value at the final node. path is the normalized form used
+// for matching, while orig is the pattern as written and is used to recover the
+// original wildcard names.
+func insertPattern[T any](root *node[T], path, orig, pattern string, value T, replace bool) error {
 	n := root
+	var names []string
 	for len(path) > 0 {
 		switch path[0] {
 		case ':':
 			name, tail := splitWildcard(path)
+			origName, origTail := splitWildcard(orig)
+			names = append(names, origName)
 			if n.catchAll != nil {
 				return &ConflictError{Pattern: pattern, Existing: n.catchAll.name, Kind: "catch-all"}
 			}
@@ -44,9 +53,11 @@ func insertPattern[T any](root *node[T], path, pattern string, value T, replace 
 			}
 			n = n.param
 			path = tail
+			orig = origTail
 
 		case '*':
 			name := path[1:]
+			names = append(names, orig[1:])
 			if n.param != nil {
 				return &ConflictError{Pattern: pattern, Existing: n.param.name, Kind: "param"}
 			}
@@ -57,6 +68,7 @@ func insertPattern[T any](root *node[T], path, pattern string, value T, replace 
 					value:    value,
 					hasValue: true,
 					pattern:  pattern,
+					names:    names,
 				}
 				return nil
 			}
@@ -69,12 +81,14 @@ func insertPattern[T any](root *node[T], path, pattern string, value T, replace 
 			n.catchAll.value = value
 			n.catchAll.hasValue = true
 			n.catchAll.pattern = pattern
+			n.catchAll.names = names
 			return nil
 
 		default:
 			end := nextWildcard(path)
 			n = insertStatic(n, path[:end])
 			path = path[end:]
+			orig = orig[end:]
 		}
 	}
 
@@ -84,6 +98,7 @@ func insertPattern[T any](root *node[T], path, pattern string, value T, replace 
 	n.value = value
 	n.hasValue = true
 	n.pattern = pattern
+	n.names = names
 	return nil
 }
 
@@ -102,6 +117,7 @@ func insertStatic[T any](n *node[T], text string) *node[T] {
 				value:    n.value,
 				hasValue: n.hasValue,
 				pattern:  n.pattern,
+				names:    n.names,
 			}
 			n.prefix = n.prefix[:common]
 			n.indices = child.prefix[:1]
@@ -112,6 +128,7 @@ func insertStatic[T any](n *node[T], text string) *node[T] {
 			n.value = zero
 			n.hasValue = false
 			n.pattern = ""
+			n.names = nil
 		}
 
 		rest := text[len(n.prefix):]
@@ -153,7 +170,7 @@ func matchNode[T any](n *node[T], subj, p string, params []Param) (Match[T], boo
 
 	if p == "" {
 		if n.hasValue {
-			return Match[T]{Value: n.value, Params: Params{list: params}, Pattern: n.pattern}, true
+			return Match[T]{Value: n.value, Params: Params{list: applyNames(n.names, params)}, Pattern: n.pattern}, true
 		}
 		if n.catchAll != nil {
 			return catchAllMatch(n, params, "")
@@ -178,11 +195,26 @@ func matchNode[T any](n *node[T], subj, p string, params []Param) (Match[T], boo
 }
 
 func catchAllMatch[T any](n *node[T], params []Param, rest string) (Match[T], bool) {
+	params = append(params, Param{Key: n.catchAll.name, Value: "/" + rest})
 	return Match[T]{
 		Value:   n.catchAll.value,
-		Params:  Params{list: append(params, Param{Key: n.catchAll.name, Value: "/" + rest})},
+		Params:  Params{list: applyNames(n.catchAll.names, params)},
 		Pattern: n.catchAll.pattern,
 	}, true
+}
+
+// applyNames replaces the normalized wildcard keys gathered during matching
+// with the names written in the registered pattern. The order of params always
+// follows the order of names in the pattern. If the lengths disagree (which
+// should not happen), the normalized keys are kept as a safe fallback.
+func applyNames(names []string, params []Param) []Param {
+	if len(names) != len(params) {
+		return params
+	}
+	for i := range params {
+		params[i].Key = names[i]
+	}
+	return params
 }
 
 // nextWildcard returns the index of the next ':' or '*' that starts a segment,

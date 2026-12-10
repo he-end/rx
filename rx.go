@@ -24,7 +24,8 @@ type config struct {
 type Option func(*config)
 
 // WithCaseInsensitive makes static path segments match ASCII case-insensitively.
-// Wildcard names are stored lowercased; Params.Get still accepts any casing.
+// Wildcard names keep the casing used at registration, so Request.PathValue
+// must be called with that name; Params.Get still accepts any casing.
 func WithCaseInsensitive() Option {
 	return func(c *config) { c.caseInsensitive = true }
 }
@@ -130,7 +131,7 @@ func (t *Tree[T]) add(pattern string, value T, replace bool) error {
 	if t.root == nil {
 		t.root = &node[T]{}
 	}
-	return insertPattern(t.root, path, pattern, value, replace)
+	return insertPattern(t.root, path, pattern, pattern, value, replace)
 }
 
 func (t *Tree[T]) lookup(path string) (Match[T], bool) {
