@@ -409,6 +409,64 @@ func TestCaseInsensitive(t *testing.T) {
 	}
 }
 
+func TestCaseInsensitivePreservesWildcardNames(t *testing.T) {
+	tr := rx.New[string](rx.WithCaseInsensitive())
+	mustAdd(t, tr, "/Users/:userID/Posts/:PostID", "value")
+
+	m, ok := tr.Lookup("/users/42/posts/99")
+	if !ok {
+		t.Fatal("expected match")
+	}
+	if got := m.Params.Get("userID"); got != "42" {
+		t.Fatalf("Get(userID) = %q, want 42", got)
+	}
+	if got := m.Params.Get("USERID"); got != "42" {
+		t.Fatalf("Get(USERID) = %q, want 42", got)
+	}
+	want := map[string]string{"userID": "42", "PostID": "99"}
+	if got := m.Params.Map(); !equalMap(got, want) {
+		t.Fatalf("Map() = %v, want %v", got, want)
+	}
+	list := m.Params.List()
+	if len(list) != 2 || list[0].Key != "userID" || list[1].Key != "PostID" {
+		t.Fatalf("List() = %v", list)
+	}
+
+	mustAdd(t, tr, "/Files/*FilePath", "files")
+	m, ok = tr.Lookup("/FILES/a/b")
+	if !ok {
+		t.Fatal("expected catch-all match")
+	}
+	if got := m.Params.Map(); !equalMap(got, map[string]string{"FilePath": "/a/b"}) {
+		t.Fatalf("catch-all Map() = %v, want map[FilePath:/a/b]", got)
+	}
+}
+
+func TestCaseInsensitivePerRouteWildcardNames(t *testing.T) {
+	tr := rx.New[string](rx.WithCaseInsensitive())
+	mustAdd(t, tr, "/users/:userID", "profile")
+	mustAdd(t, tr, "/users/:USERID/settings", "settings")
+
+	m, ok := tr.Lookup("/USERS/7/settings")
+	if !ok {
+		t.Fatal("expected match")
+	}
+	if got := m.Params.Map(); !equalMap(got, map[string]string{"USERID": "7"}) {
+		t.Fatalf("Map() = %v, want map[USERID:7]", got)
+	}
+	if got := m.Params.Get("userID"); got != "7" {
+		t.Fatalf("Get(userID) = %q, want 7", got)
+	}
+
+	m, ok = tr.Lookup("/USERS/7")
+	if !ok {
+		t.Fatal("expected profile match")
+	}
+	if got := m.Params.Map(); !equalMap(got, map[string]string{"userID": "7"}) {
+		t.Fatalf("profile Map() = %v, want map[userID:7]", got)
+	}
+}
+
 func TestIgnoreTrailingSlash(t *testing.T) {
 	tr := rx.New[string](rx.WithIgnoreTrailingSlash())
 

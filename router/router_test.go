@@ -239,6 +239,26 @@ func TestRouterTreeOptions(t *testing.T) {
 	}
 }
 
+func TestRouterCaseInsensitivePathValue(t *testing.T) {
+	r := router.New(router.WithTreeOptions(rx.WithCaseInsensitive()))
+	r.GET("/Users/:userID/Posts/:PostID", func(w http.ResponseWriter, req *http.Request) {
+		fmt.Fprintf(w, "%s/%s", req.PathValue("userID"), req.PathValue("PostID"))
+	})
+	r.GET("/Files/*FilePath", func(w http.ResponseWriter, req *http.Request) {
+		io.WriteString(w, req.PathValue("FilePath"))
+	})
+
+	rec := do(r, "GET", "/users/42/posts/99")
+	if rec.Code != 200 || rec.Body.String() != "42/99" {
+		t.Fatalf("case-insensitive PathValue = %d %q", rec.Code, rec.Body.String())
+	}
+
+	rec = do(r, "GET", "/FILES/a/b.txt")
+	if rec.Code != 200 || rec.Body.String() != "/a/b.txt" {
+		t.Fatalf("case-insensitive catch-all PathValue = %d %q", rec.Code, rec.Body.String())
+	}
+}
+
 func TestPanics(t *testing.T) {
 	t.Run("duplicate", func(t *testing.T) {
 		r := router.New()
