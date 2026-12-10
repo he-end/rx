@@ -102,6 +102,81 @@ func insertPattern[T any](root *node[T], path, orig, pattern string, value T, re
 	return nil
 }
 
+// canInsertPattern checks whether pattern can be inserted into root without
+// mutating the tree or allocating new nodes.
+func canInsertPattern[T any](root *node[T], path, pattern string) error {
+	n := root
+	for len(path) > 0 {
+		switch path[0] {
+		case ':':
+			name, tail := splitWildcard(path)
+			if n.catchAll != nil {
+				return &ConflictError{Pattern: pattern, Existing: n.catchAll.name, Kind: "catch-all"}
+			}
+			if n.param == nil {
+				return nil
+			}
+			if n.param.name != name {
+				return &ConflictError{Pattern: pattern, Existing: n.param.name, Kind: "param"}
+			}
+			n = n.param
+			path = tail
+
+		case '*':
+			name := path[1:]
+			if n.param != nil {
+				return &ConflictError{Pattern: pattern, Existing: n.param.name, Kind: "param"}
+			}
+			if n.catchAll == nil {
+				return nil
+			}
+			if n.catchAll.name != name {
+				return &ConflictError{Pattern: pattern, Existing: n.catchAll.name, Kind: "catch-all"}
+			}
+			if n.catchAll.hasValue {
+				return &DuplicateError{Pattern: pattern}
+			}
+			return nil
+
+		default:
+			end := nextWildcard(path)
+			next, diverges := findStatic(n, path[:end])
+			if diverges {
+				return nil
+			}
+			n = next
+			path = path[end:]
+		}
+	}
+
+	if n.hasValue {
+		return &DuplicateError{Pattern: pattern}
+	}
+	return nil
+}
+
+// findStatic walks existing static nodes matching text. It reports diverges=true
+// when inserting text would split a prefix or create a new static child, in which
+// case no existing subtree can conflict with the rest of the pattern.
+func findStatic[T any](n *node[T], text string) (*node[T], bool) {
+	for {
+		common := lcp(n.prefix, text)
+		if common < len(n.prefix) {
+			return nil, true
+		}
+		rest := text[len(n.prefix):]
+		if rest == "" {
+			return n, false
+		}
+		i := strings.IndexByte(n.indices, rest[0])
+		if i < 0 {
+			return nil, true
+		}
+		n = n.children[i]
+		text = rest
+	}
+}
+
 // insertStatic inserts a literal path chunk below n and returns the node that
 // represents the end of the chunk, splitting an existing prefix when needed.
 func insertStatic[T any](n *node[T], text string) *node[T] {

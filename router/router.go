@@ -35,17 +35,18 @@ type Middleware = func(next http.Handler) http.Handler
 type routeKey struct{}
 
 // Router is an http.Handler that dispatches requests to handlers registered
-// per method and pattern. It is safe for concurrent use. The zero value is
-// ready to use with default behavior; prefer New when configuring options.
+// per method and pattern. Route and middleware registration and mounting are
+// not thread-safe; complete them sequentially in one goroutine before serving
+// concurrent requests. Serving after setup is safe for concurrent requests.
+// The zero value is ready to use with default behavior; prefer New when
+// configuring options.
 type Router struct {
-	mu           sync.RWMutex
 	trees        map[string]*rx.Tree[http.Handler]
 	treeOpts     []rx.Option
 	mountTargets []*Group
 
-	chainMu sync.RWMutex
-	chain   http.Handler
-	mw      []Middleware
+	chain http.Handler
+	mw    []Middleware
 
 	notFound         http.Handler
 	methodNotAllowed http.Handler
@@ -53,6 +54,15 @@ type Router struct {
 	disableAutoOptions  bool
 	disableHeadFallback bool
 	disablePathCleaning bool
+}
+
+var paramsPool = sync.Pool{
+	New: func() any { return &rx.Params{} },
+}
+
+func putParams(p *rx.Params) {
+	p.Reset()
+	paramsPool.Put(p)
 }
 
 // Option configures a Router created by New.
@@ -106,12 +116,10 @@ func New(opts ...Option) *Router {
 }
 
 // Use appends middleware to the global chain. Middleware runs after routing, so
-// it can read wildcards with Request.PathValue or rx.ParamsFromContext.
-// It does not run for 404 and 405 responses.
+// it can read wildcards with Request.PathValue or rx.ParamsFromContext. It does
+// not run for 404 and 405 responses. Call Use sequentially during setup, before
+// serving concurrent requests; registration is not thread-safe.
 func (r *Router) Use(mw ...Middleware) {
-	r.chainMu.Lock()
-	defer r.chainMu.Unlock()
-
 	for _, f := range mw {
 		if f != nil {
 			r.mw = append(r.mw, f)
@@ -136,8 +144,25 @@ func (r *Router) Use(mw ...Middleware) {
 	r.chain = h
 }
 
+func (r *Router) newTree(noLock bool) *rx.Tree[http.Handler] {
+	if len(r.treeOpts) == 0 {
+		if noLock {
+			return rx.New[http.Handler](rx.WithoutLocking())
+		}
+		return rx.New[http.Handler]()
+	}
+	opts := make([]rx.Option, 0, len(r.treeOpts)+1)
+	opts = append(opts, r.treeOpts...)
+	if noLock {
+		opts = append(opts, rx.WithoutLocking())
+	}
+	return rx.New[http.Handler](opts...)
+}
+
 // Handle registers h for method and pattern. It panics when the method is
-// invalid, h is nil, or the pattern cannot be registered.
+// invalid, h is nil, or the pattern cannot be registered. Register routes
+// sequentially in one goroutine before serving concurrent requests; registration
+// is not thread-safe.
 func (r *Router) Handle(method, pattern string, h http.Handler) {
 	if h == nil {
 		panic(fmt.Sprintf("router: nil handler for %s %s", method, pattern))
@@ -145,29 +170,160 @@ func (r *Router) Handle(method, pattern string, h http.Handler) {
 	if method == "" || strings.ContainsAny(method, " \t\r\n") {
 		panic(fmt.Sprintf("router: invalid HTTP method %q", method))
 	}
+	r.register(method, pattern, h)
+}
 
-	r.mu.Lock()
+func (r *Router) register(method, pattern string, h http.Handler) {
+	if len(r.mountTargets) > 0 {
+		// Validate against this router and every router it is (transitively)
+		// mounted onto before mutating anything. That way a conflict panics without
+		// leaving the route registered on only part of the mount graph.
+		if err := r.canRegisterSingle(method, pattern); err != nil {
+			panic(err)
+		}
+	}
+
 	if r.trees == nil {
 		r.trees = make(map[string]*rx.Tree[http.Handler])
 	}
 	t := r.trees[method]
+	created := false
 	if t == nil {
-		t = rx.New[http.Handler](r.treeOpts...)
-		r.trees[method] = t
+		t = r.newTree(true)
+		created = true
 	}
 	if err := t.TryAdd(pattern, h); err != nil {
-		r.mu.Unlock()
 		panic(err)
 	}
-	targets := append([]*Group(nil), r.mountTargets...)
-	r.mu.Unlock()
+	// Only publish a freshly created tree after TryAdd succeeds, otherwise an
+	// invalid first pattern for a method would leave an empty tree behind that
+	// 404/405/OPTIONS scanning has to walk on every request.
+	if created {
+		r.trees[method] = t
+	}
+	if len(r.mountTargets) == 0 {
+		return
+	}
+	wrapped := r.liveHandler(h)
+	for _, g := range r.mountTargets {
+		g.register(method, pattern, wrapped)
+	}
+}
 
-	if len(targets) > 0 {
-		wrapped := r.liveHandler(h)
-		for _, g := range targets {
-			g.Handle(method, pattern, wrapped)
+// canRegisterSingle checks whether a single (method, pattern) route can be
+// registered on r and all transitive mount targets without allocating scratch
+// trees in the common non-diamond case.
+func (r *Router) canRegisterSingle(method, pattern string) error {
+	if err := r.canAcceptSingle(method, pattern); err != nil {
+		return err
+	}
+	if len(r.mountTargets) == 0 {
+		return nil
+	}
+	if len(r.mountTargets) == 1 {
+		g := r.mountTargets[0]
+		return g.router.canRegisterSingle(method, joinPrefix(g.prefix, pattern))
+	}
+
+	// If multiple targets point to the same destination router (diamond DAG),
+	// fall back to batch validation so prefixes are checked against each other.
+	seen := make(map[*Router]struct{}, len(r.mountTargets))
+	diamond := false
+	for _, g := range r.mountTargets {
+		if _, ok := seen[g.router]; ok {
+			diamond = true
+			break
+		}
+		seen[g.router] = struct{}{}
+	}
+	if !diamond {
+		for _, g := range r.mountTargets {
+			if err := g.router.canRegisterSingle(method, joinPrefix(g.prefix, pattern)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return r.canRegisterRoutes([]mountedRoute{{method: method, pattern: pattern}})
+}
+
+func (r *Router) canAcceptSingle(method, pattern string) error {
+	if t := r.trees[method]; t != nil {
+		return t.CanAdd(pattern)
+	}
+	return r.newTree(true).CanAdd(pattern)
+}
+
+// canRegisterRoutes reports whether routes can be registered on r (and on every
+// router r is transitively mounted onto) without conflicts. It uses scratch
+// trees only for the methods present in routes so the real route tables are
+// never mutated by validation.
+func (r *Router) canRegisterRoutes(routes []mountedRoute) error {
+	if len(routes) == 0 {
+		return nil
+	}
+
+	neededMethods := make(map[string]struct{}, 4)
+	for _, rt := range routes {
+		neededMethods[rt.method] = struct{}{}
+	}
+
+	scratch := make(map[string]*rx.Tree[http.Handler], len(neededMethods))
+	get := func(method string) *rx.Tree[http.Handler] {
+		t := scratch[method]
+		if t == nil {
+			t = r.newTree(true)
+			scratch[method] = t
+		}
+		return t
+	}
+	var probe http.Handler = http.NotFoundHandler()
+	for method := range neededMethods {
+		if t := r.trees[method]; t != nil {
+			var addErr error
+			t.Walk(func(pattern string, _ http.Handler) bool {
+				if err := get(method).TryAdd(pattern, probe); err != nil {
+					addErr = err
+					return false
+				}
+				return true
+			})
+			if addErr != nil {
+				return addErr
+			}
 		}
 	}
+	for _, rt := range routes {
+		if err := get(rt.method).TryAdd(rt.pattern, probe); err != nil {
+			return err
+		}
+	}
+
+	if len(r.mountTargets) == 0 {
+		return nil
+	}
+
+	// Group routes per destination router so each router validates the full
+	// batch it will receive (a router may be reachable under several prefixes).
+	perRouter := make(map[*Router][]mountedRoute, len(r.mountTargets))
+	order := make([]*Router, 0, len(r.mountTargets))
+	for _, g := range r.mountTargets {
+		if _, ok := perRouter[g.router]; !ok {
+			order = append(order, g.router)
+		}
+		for _, rt := range routes {
+			perRouter[g.router] = append(perRouter[g.router], mountedRoute{
+				method:  rt.method,
+				pattern: joinPrefix(g.prefix, rt.pattern),
+			})
+		}
+	}
+	for _, target := range order {
+		if err := target.canRegisterRoutes(perRouter[target]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // HandleFunc registers h for method and pattern.
@@ -226,7 +382,8 @@ func (r *Router) With(mw ...Middleware) *Group {
 
 // Mount mounts sub onto r under prefix. Existing and subsequently registered
 // routes on sub are propagated to r, and both r's and sub's middleware chains run
-// post-routing.
+// post-routing. Mount sequentially during setup in one goroutine, before serving
+// concurrent requests; mounting is not thread-safe.
 func (r *Router) Mount(prefix string, sub *Router) {
 	r.Group(prefix).Mount(sub)
 }
@@ -241,7 +398,10 @@ func (r *Router) AddRoutes(routes ...Route) {
 	registerRoutes(routes, r.Handle)
 }
 
-// ServeHTTP implements http.Handler.
+// ServeHTTP implements http.Handler. Route, middleware, and mount registration
+// must be completed sequentially in one goroutine before concurrent requests
+// are served. ServeHTTP only reads router state, so concurrent serving after
+// setup is safe.
 //
 // When path cleaning is enabled (the default), a request whose URL path is not
 // canonical (for example "/public/../admin" or "//admin") is answered with a
@@ -265,30 +425,32 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
-	if m, ok := r.lookup(req.Method, lookupPath); ok {
-		r.serve(w, req, m)
+	p := paramsPool.Get().(*rx.Params)
+	defer putParams(p)
+
+	if m, ok := r.lookup(req.Method, lookupPath, p); ok {
+		r.serve(w, req, m, r.chain)
 		return
 	}
-
-	allow := r.allowedMethods(lookupPath)
+	allow := r.allowedMethods(lookupPath, p)
 	if len(allow) > 0 {
 		if req.Method == http.MethodOptions && !r.disableAutoOptions {
-			w.Header().Set("Allow", strings.Join(allow, ", "))
+			allowValue := strings.Join(allow, ", ")
+			w.Header().Set("Allow", allowValue)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		r.serveMethodNotAllowed(w, req, allow)
+		r.serveMethodNotAllowed(w, req, allow, r.methodNotAllowed)
 		return
 	}
-	r.serveNotFound(w, req)
+	r.serveNotFound(w, req, r.notFound)
 }
 
-func (r *Router) serve(w http.ResponseWriter, req *http.Request, m rx.Match[http.Handler]) {
+func (r *Router) serve(w http.ResponseWriter, req *http.Request, m rx.Match[http.Handler], chain http.Handler) {
 	ctx := rx.WithPattern(req.Context(), m.Pattern)
 	if m.Params.Len() > 0 {
 		ctx = rx.WithParams(ctx, m.Params)
 	}
-	chain := r.handlerChain()
 	if chain != nil {
 		ctx = context.WithValue(ctx, routeKey{}, m.Value)
 	}
@@ -306,7 +468,7 @@ func (r *Router) serve(w http.ResponseWriter, req *http.Request, m rx.Match[http
 }
 
 func (r *Router) serveChain(w http.ResponseWriter, req *http.Request, h http.Handler) {
-	chain := r.handlerChain()
+	chain := r.chain
 	if chain == nil {
 		h.ServeHTTP(w, req)
 		return
@@ -362,29 +524,16 @@ func cleanPath(p string) string {
 	return np
 }
 
-func (r *Router) handlerChain() http.Handler {
-	r.chainMu.RLock()
-	c := r.chain
-	r.chainMu.RUnlock()
-	return c
-}
-
-func (r *Router) lookup(method, path string) (rx.Match[http.Handler], bool) {
-	r.mu.RLock()
-	t := r.trees[method]
-	r.mu.RUnlock()
-	if t != nil {
-		if m, ok := t.Lookup(path); ok {
+func (r *Router) lookup(method, path string, p *rx.Params) (rx.Match[http.Handler], bool) {
+	if t := r.trees[method]; t != nil {
+		if m, ok := t.LookupInto(path, p); ok {
 			return m, true
 		}
 	}
 
 	if method == http.MethodHead && !r.disableHeadFallback {
-		r.mu.RLock()
-		t = r.trees[http.MethodGet]
-		r.mu.RUnlock()
-		if t != nil {
-			if m, ok := t.Lookup(path); ok {
+		if t := r.trees[http.MethodGet]; t != nil {
+			if m, ok := t.LookupInto(path, p); ok {
 				return m, true
 			}
 		}
@@ -392,14 +541,11 @@ func (r *Router) lookup(method, path string) (rx.Match[http.Handler], bool) {
 	return rx.Match[http.Handler]{}, false
 }
 
-func (r *Router) allowedMethods(path string) []string {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
+func (r *Router) allowedMethods(path string, p *rx.Params) []string {
 	out := make([]string, 0, len(r.trees)+1)
 	var hasGet, hasHead bool
 	for method, t := range r.trees {
-		if _, ok := t.Lookup(path); ok {
+		if _, ok := t.LookupInto(path, p); ok {
 			out = append(out, method)
 			switch method {
 			case http.MethodGet:
@@ -416,32 +562,41 @@ func (r *Router) allowedMethods(path string) []string {
 	return out
 }
 
-func (r *Router) serveMethodNotAllowed(w http.ResponseWriter, req *http.Request, allow []string) {
+func (r *Router) serveMethodNotAllowed(w http.ResponseWriter, req *http.Request, allow []string, h http.Handler) {
 	w.Header().Set("Allow", strings.Join(allow, ", "))
-	if r.methodNotAllowed != nil {
-		r.methodNotAllowed.ServeHTTP(w, req)
+	if h != nil {
+		h.ServeHTTP(w, req)
 		return
 	}
 	http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 }
 
-func (r *Router) serveNotFound(w http.ResponseWriter, req *http.Request) {
-	if r.notFound != nil {
-		r.notFound.ServeHTTP(w, req)
+func (r *Router) serveNotFound(w http.ResponseWriter, req *http.Request, h http.Handler) {
+	if h != nil {
+		h.ServeHTTP(w, req)
 		return
 	}
 	http.NotFound(w, req)
 }
 
-// CloneContext returns a detached copy of ctx carrying cloned route params
-// and pattern that are safe to retain across goroutines.
-func CloneContext(ctx context.Context) context.Context {
+// DetachContext returns a copy of ctx detached from parent cancellation and
+// deadlines, carrying cloned route params and pattern that are safe to retain
+// across goroutines after ServeHTTP returns.
+func DetachContext(ctx context.Context) context.Context {
 	if ctx == nil {
 		return context.Background()
+	}
+	if ctx.Done() != nil {
+		ctx = context.WithoutCancel(ctx)
 	}
 	p := rx.ParamsFromContext(ctx)
 	if p.Len() == 0 {
 		return ctx
 	}
 	return rx.WithParams(ctx, p.Clone())
+}
+
+// CloneContext is an alias for DetachContext.
+func CloneContext(ctx context.Context) context.Context {
+	return DetachContext(ctx)
 }

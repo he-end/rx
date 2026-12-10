@@ -18,10 +18,17 @@ type Map = Tree[any]
 type config struct {
 	caseInsensitive     bool
 	ignoreTrailingSlash bool
+	noLock              bool
 }
 
 // Option configures a Tree created by New.
 type Option func(*config)
+
+// WithoutLocking disables internal RWMutex synchronization on Tree operations.
+// Use this when all routes are registered before concurrent lookups begin.
+func WithoutLocking() Option {
+	return func(c *config) { c.noLock = true }
+}
 
 // WithCaseInsensitive makes static path segments match ASCII case-insensitively.
 // Wildcard names keep the casing used at registration, so Request.PathValue
@@ -50,9 +57,20 @@ func New[T any](opts ...Option) *Tree[T] {
 // TryAdd registers pattern with value and reports invalid patterns, conflicts,
 // and duplicates instead of panicking.
 func (t *Tree[T]) TryAdd(pattern string, value T) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	if !t.config.noLock {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+	}
 	return t.add(pattern, value, false)
+}
+
+// CanAdd reports whether pattern can be registered without modifying the tree.
+func (t *Tree[T]) CanAdd(pattern string) error {
+	if !t.config.noLock {
+		t.mu.RLock()
+		defer t.mu.RUnlock()
+	}
+	return t.canAdd(pattern)
 }
 
 // Add registers pattern with value. It panics with *InvalidPatternError,
@@ -67,8 +85,10 @@ func (t *Tree[T]) Add(pattern string, value T) {
 // already registered. Invalid patterns and conflicts are reported instead of
 // panicking.
 func (t *Tree[T]) TrySet(pattern string, value T) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	if !t.config.noLock {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+	}
 	return t.add(pattern, value, true)
 }
 
@@ -85,9 +105,40 @@ func (t *Tree[T]) Set(pattern string, value T) {
 // wildcards. It never panics and reports no match for empty paths or paths that
 // do not start with "/".
 func (t *Tree[T]) Lookup(path string) (Match[T], bool) {
+	if t.config.noLock {
+		return t.lookup(path, nil)
+	}
 	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return t.lookup(path)
+	m, ok := t.lookup(path, nil)
+	t.mu.RUnlock()
+	return m, ok
+}
+
+// LookupInto resolves path like Lookup, reusing dst's backing slice when dst is
+// non-nil to avoid wildcard slice allocations. On return, dst holds the updated
+// buffer (still empty when no match or no wildcards).
+func (t *Tree[T]) LookupInto(path string, dst *Params) (Match[T], bool) {
+	var buf []Param
+	if dst != nil {
+		buf = dst.list[:0]
+	}
+	var m Match[T]
+	var ok bool
+	if t.config.noLock {
+		m, ok = t.lookup(path, buf)
+	} else {
+		t.mu.RLock()
+		m, ok = t.lookup(path, buf)
+		t.mu.RUnlock()
+	}
+	if dst != nil && ok {
+		if m.Params.Len() > 0 {
+			dst.list = m.Params.list
+		} else {
+			m.Params.list = nil
+		}
+	}
+	return m, ok
 }
 
 // Walk calls fn for every registered pattern and value in the tree.
@@ -96,9 +147,14 @@ func (t *Tree[T]) Walk(fn func(pattern string, value T) bool) {
 	if fn == nil {
 		return
 	}
-	t.mu.RLock()
-	entries := collectEntries(t.root, nil)
-	t.mu.RUnlock()
+	var entries []entry[T]
+	if t.config.noLock {
+		entries = collectEntries(t.root, nil)
+	} else {
+		t.mu.RLock()
+		entries = collectEntries(t.root, nil)
+		t.mu.RUnlock()
+	}
 
 	for _, e := range entries {
 		if !fn(e.pattern, e.value) {
@@ -117,9 +173,9 @@ type Match[T any] struct {
 	Pattern string
 }
 
-func (t *Tree[T]) add(pattern string, value T, replace bool) error {
+func (t *Tree[T]) normalizePattern(pattern string) (string, error) {
 	if err := validatePattern(pattern); err != nil {
-		return err
+		return "", err
 	}
 	path := pattern
 	if t.config.caseInsensitive {
@@ -128,13 +184,32 @@ func (t *Tree[T]) add(pattern string, value T, replace bool) error {
 	if t.config.ignoreTrailingSlash {
 		path = trimTrailingSlash(path)
 	}
+	return path, nil
+}
+
+func (t *Tree[T]) canAdd(pattern string) error {
+	path, err := t.normalizePattern(pattern)
+	if err != nil {
+		return err
+	}
+	if t.root == nil {
+		return nil
+	}
+	return canInsertPattern(t.root, path, pattern)
+}
+
+func (t *Tree[T]) add(pattern string, value T, replace bool) error {
+	path, err := t.normalizePattern(pattern)
+	if err != nil {
+		return err
+	}
 	if t.root == nil {
 		t.root = &node[T]{}
 	}
 	return insertPattern(t.root, path, pattern, pattern, value, replace)
 }
 
-func (t *Tree[T]) lookup(path string) (Match[T], bool) {
+func (t *Tree[T]) lookup(path string, buf []Param) (Match[T], bool) {
 	if t.root == nil || path == "" || path[0] != '/' {
 		return Match[T]{}, false
 	}
@@ -147,5 +222,5 @@ func (t *Tree[T]) lookup(path string) (Match[T], bool) {
 		mp = trimTrailingSlash(mp)
 		subject = subject[:len(mp)]
 	}
-	return matchNode(t.root, subject, mp, nil)
+	return matchNode(t.root, subject, mp, buf)
 }

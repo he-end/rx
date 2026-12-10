@@ -15,7 +15,9 @@ type Route struct {
 	Middleware []Middleware
 }
 
-// Group registers routes sharing a path prefix and middleware chain.
+// Group registers routes sharing a path prefix and middleware chain. Group
+// registration and mounting are not thread-safe; finish setup sequentially in
+// one goroutine before serving concurrent requests.
 type Group struct {
 	router     *Router
 	standalone *Router
@@ -42,10 +44,11 @@ func (g *Group) Group(prefix string, mw ...Middleware) *Group {
 	if prefix != "" {
 		nextPrefix = joinPrefix(g.prefix, prefix)
 	}
+	combined := cloneMiddleware(g.mw, mw...)
 	return &Group{
 		router: g.router,
 		prefix: nextPrefix,
-		mw:     cloneMiddleware(g.mw, mw...),
+		mw:     combined,
 	}
 }
 
@@ -55,6 +58,8 @@ func (g *Group) With(mw ...Middleware) *Group {
 }
 
 // Use appends middleware to g for routes and sub-groups registered afterward.
+// Call it sequentially during setup before serving concurrent requests;
+// registration is not thread-safe.
 func (g *Group) Use(mw ...Middleware) {
 	if g == nil || g.router == nil {
 		panic("router: nil group router")
@@ -74,7 +79,17 @@ func (g *Group) Handle(method, pattern string, h http.Handler) {
 	if h == nil {
 		panic(fmt.Sprintf("router: nil handler for %s %s", method, pattern))
 	}
-	g.router.Handle(method, joinPrefix(g.prefix, pattern), wrapHandler(h, g.mw))
+	if method == "" || strings.ContainsAny(method, " \t\r\n") {
+		panic(fmt.Sprintf("router: invalid HTTP method %q", method))
+	}
+	g.register(method, pattern, h)
+}
+
+func (g *Group) register(method, pattern string, h http.Handler) {
+	if h == nil {
+		panic(fmt.Sprintf("router: nil handler for %s %s", method, pattern))
+	}
+	g.router.register(method, joinPrefix(g.prefix, pattern), wrapHandler(h, g.mw))
 }
 
 // HandleFunc registers h for method and pattern under g's prefix and middleware.
@@ -152,7 +167,8 @@ type mountedRoute struct {
 
 // Mount mounts sub onto g. Existing and subsequently registered routes on sub
 // are propagated to g, and sub's global middleware chain runs inside g's
-// middleware.
+// middleware. Mount is not thread-safe; call it sequentially during setup in
+// one goroutine before serving concurrent requests.
 func (g *Group) Mount(sub *Router) {
 	if g == nil || g.router == nil {
 		panic("router: nil group router")
@@ -166,26 +182,87 @@ func (g *Group) Mount(sub *Router) {
 		panic("router: cyclic mount")
 	}
 
-	collected := sub.attachMountTarget(g, selfMount)
+	collected, attached := sub.attachMountTarget(g, selfMount)
+	if !attached {
+		// The same router is already mounted at this prefix. Live propagation
+		// keeps it in sync, so re-attaching would only duplicate routes.
+		return
+	}
 
-	for _, rt := range collected {
-		h := rt.handler
-		if !selfMount {
-			h = sub.liveHandler(h)
+	if !selfMount {
+		// If registration fails, remove the target again so a failed Mount does
+		// not leave sub permanently wired to a partially-populated parent.
+		committed := false
+		defer func() {
+			if !committed {
+				sub.detachMountTarget(g)
+			}
+		}()
+
+		// Validate the whole batch against the destination graph before
+		// registering anything, so conflicts panic without partial state.
+		g.validateCollected(collected)
+
+		for _, rt := range collected {
+			g.register(rt.method, rt.pattern, sub.liveHandler(rt.handler))
 		}
-		g.Handle(rt.method, rt.pattern, h)
+		committed = true
+		return
+	}
+
+	g.validateCollected(collected)
+	for _, rt := range collected {
+		g.register(rt.method, rt.pattern, rt.handler)
 	}
 }
 
-func (r *Router) attachMountTarget(g *Group, selfMount bool) []mountedRoute {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
+// attachMountTarget collects sub's routes and records g as a mount target.
+// It reports false when g is already attached at the same (router, prefix) target.
+func (r *Router) attachMountTarget(g *Group, selfMount bool) ([]mountedRoute, bool) {
+	if !selfMount {
+		prefix := strings.TrimRight(g.prefix, "/")
+		for _, t := range r.mountTargets {
+			// Prefixes that differ only by trailing slashes resolve to the same
+			// routes, so treat them as the same mount target.
+			if t.router == g.router && strings.TrimRight(t.prefix, "/") == prefix {
+				return nil, false
+			}
+		}
+	}
 	collected := collectRouterRoutes(r)
 	if !selfMount {
 		r.mountTargets = append(r.mountTargets, g)
 	}
-	return collected
+	return collected, true
+}
+
+// detachMountTarget removes g from r's mount targets after a failed Mount.
+func (r *Router) detachMountTarget(g *Group) {
+	for i, t := range r.mountTargets {
+		if t == g {
+			r.mountTargets = append(r.mountTargets[:i], r.mountTargets[i+1:]...)
+			return
+		}
+	}
+}
+
+// validateCollected checks that all routes collected from a sub-router can be
+// registered on g without conflicts, including on routers g is itself mounted
+// onto, before any of them are registered.
+func (g *Group) validateCollected(collected []mountedRoute) {
+	if len(collected) == 0 {
+		return
+	}
+	routes := make([]mountedRoute, 0, len(collected))
+	for _, rt := range collected {
+		routes = append(routes, mountedRoute{
+			method:  rt.method,
+			pattern: joinPrefix(g.prefix, rt.pattern),
+		})
+	}
+	if err := g.router.canRegisterRoutes(routes); err != nil {
+		panic(err)
+	}
 }
 
 func collectRouterRoutes(r *Router) []mountedRoute {
@@ -226,11 +303,7 @@ func wouldCycle(parent, child *Router) bool {
 		cur := queue[0]
 		queue = queue[1:]
 
-		cur.mu.RLock()
-		targets := append([]*Group(nil), cur.mountTargets...)
-		cur.mu.RUnlock()
-
-		for _, t := range targets {
+		for _, t := range cur.mountTargets {
 			if t.router == child {
 				return true
 			}

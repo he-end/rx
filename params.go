@@ -15,8 +15,10 @@ type Params struct {
 	list []Param
 }
 
-// Reset emty slice without throwing memory capacity that have allocated.
+// Reset empties the slice while preserving its allocated capacity and clearing
+// string references so pooled backing arrays do not retain request strings.
 func (p *Params) Reset() {
+	clear(p.list[:cap(p.list)])
 	p.list = p.list[:0]
 }
 
