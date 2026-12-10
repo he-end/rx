@@ -27,7 +27,35 @@
 // "*name". Matching backtracks, so a static branch that fails deeper in the
 // tree still allows a sibling wildcard branch to match.
 //
-// Tree is safe for concurrent use. Registration (Add, TryAdd, Set, TrySet) is
-// serialized, while Lookup can run in parallel. The zero value is ready to use
-// and behaves like New with no options.
+// By default, Tree is safe for concurrent use: registration methods (Add,
+// TryAdd, Set, TrySet) synchronize with each other and with lookups. Multiple
+// Lookup calls can run in parallel. This is useful when a tree may be updated
+// while other goroutines read it:
+//
+//	tree := New[string]() // locking is enabled by default
+//	tree.Add("/ready", "ok")
+//	// Concurrent Lookup and Add/Set calls are safe on this tree.
+//
+// For a tree that is configured once and only read afterward, pass
+// [WithoutLocking] to avoid the internal RWMutex on every operation:
+//
+//	tree := New[string](WithoutLocking())
+//	tree.Add("/ready", "ok") // finish all registration before serving
+//	value, ok := tree.Lookup("/ready")
+//
+// WithoutLocking disables synchronization; it does not make concurrent
+// mutation safe. Do not call Add, TryAdd, Set, or TrySet concurrently with any
+// other operation on that tree. Read-only operations such as Lookup and
+// CanAdd may run concurrently after setup is complete, while no goroutine
+// mutates the tree.
+// The zero value is ready to use and behaves like New with no options.
+//
+// # ParamsFromContext returns the route parameters associated with ctx.
+//
+// ## WARNING:
+//
+// The returned Params is backed by a pooled buffer that is recycled
+// as soon as ServeHTTP returns. Do NOT retain the returned Params or ctx
+// across goroutines after the HTTP handler finishes; call params.Clone()
+// or CloneContext(ctx) before spawning background work.
 package rx

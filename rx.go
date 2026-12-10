@@ -3,8 +3,10 @@ package rx
 import "sync"
 
 // Tree is a compressed radix tree mapping URL path patterns to values of type
-// T. It is safe for concurrent use. The zero value is ready to use and behaves
-// like New with no options; a Tree must not be copied after first use.
+// T. By default, its operations are safe for concurrent use. A Tree created
+// with WithoutLocking requires callers to finish all mutations before
+// concurrent reads begin. The zero value is ready to use and behaves like New
+// with no options; a Tree must not be copied after first use.
 type Tree[T any] struct {
 	mu     sync.RWMutex
 	root   *node[T]
@@ -25,7 +27,9 @@ type config struct {
 type Option func(*config)
 
 // WithoutLocking disables internal RWMutex synchronization on Tree operations.
-// Use this when all routes are registered before concurrent lookups begin.
+// Use it when all routes are registered before concurrent lookups begin. With
+// this option, no operation may mutate the Tree concurrently with any other
+// operation; the caller is responsible for synchronization during setup.
 func WithoutLocking() Option {
 	return func(c *config) { c.noLock = true }
 }

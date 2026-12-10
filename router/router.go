@@ -12,6 +12,28 @@
 // Captured wildcards are available through Request.PathValue and through
 // rx.ParamsFromContext.
 //
+// Route, middleware, group, and mount setup is not thread-safe. Complete it
+// sequentially in one goroutine before serving concurrent HTTP requests. The
+// router creates its internal rx.Tree values with rx.WithoutLocking(), so
+// serving is read-only and avoids tree locks after setup. For example:
+//
+//	r := router.New()
+//	r.GET("/health", healthHandler) // finish registration first
+//	http.ListenAndServe(":8080", r) // requests may then be served concurrently
+//
+// Do not call Handle, Use, Group registration methods, or Mount while requests
+// are being served.
+//
+// A Group shares a path prefix and can add middleware to its routes:
+//
+//	r := router.New()
+//	api := r.Group("/api", authMiddleware)
+//	api.GET("/users/:id", getUser)
+//	http.ListenAndServe(":8080", r)
+//
+// This registers GET /api/users/:id. Group.Use adds middleware for routes
+// registered afterward; Group.Group creates a nested prefix.
+//
 // By default, non-canonical request paths are answered with a 308 redirect to
 // the cleaned path instead of being routed directly, and paths containing ASCII
 // control characters or backslashes are rejected with 400. See WithoutPathCleaning.
