@@ -11,6 +11,12 @@ type Param struct {
 // Params holds the wildcards captured for one match. The zero value is valid
 // and empty. Lookup only allocates a Params slice when the matched pattern
 // contains wildcards.
+//
+// Params returned by a router request context are valid only until that
+// request's ServeHTTP call returns. The router reuses their backing storage;
+// do not retain them or a slice returned by List for later or concurrent use.
+// Call Clone before starting a goroutine or otherwise using Params after the
+// handler returns.
 type Params struct {
 	list []Param
 }
@@ -67,7 +73,9 @@ func (p Params) Has(key string) bool {
 }
 
 // List returns the captured wildcards in path order. The returned slice is
-// owned by the tree and must not be modified.
+// owned by the Params and must not be modified. For Params obtained from a
+// router request context, the slice is valid only until ServeHTTP returns;
+// clone the Params before retaining the slice or using it asynchronously.
 func (p Params) List() []Param {
 	return p.list
 }
@@ -98,7 +106,9 @@ func WithParams(ctx context.Context, p Params) context.Context {
 }
 
 // ParamsFromContext returns the Params stored by WithParams, or the zero value
-// if ctx is nil or carries none.
+// if ctx is nil or carries none. Params obtained from a router request context
+// must not be retained beyond that request's ServeHTTP call: the router reuses
+// their backing storage. Call Clone before using them asynchronously.
 func ParamsFromContext(ctx context.Context) Params {
 	if ctx == nil {
 		return Params{}

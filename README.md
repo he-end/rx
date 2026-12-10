@@ -12,7 +12,8 @@ No third-party dependencies.
 - Static > `:param` > `*catchAll` priority with full backtracking.
 - Zero allocations for static lookups.
 - Generic `Tree[T]` plus `rx.Map` (`Tree[any]`) for map-style route tables.
-- Safe for concurrent reads; registration is serialized internally.
+- `Tree` supports concurrent reads and serialized registration. The `router`
+  package requires sequential setup before concurrent serving.
 - Optional ASCII case-insensitive matching and trailing-slash normalization.
 - Ready-to-use `net/http` router with params in context and `Request.PathValue`.
 
@@ -166,6 +167,14 @@ Router behavior:
   explicit OPTIONS route exists or the feature is disabled.
 - Wildcards are available with both `req.PathValue("id")` and
   `rx.ParamsFromContext(req.Context())`.
+- Params read from a request context are valid only until that request's
+  `ServeHTTP` call returns. The router reuses their backing storage, so do not
+  retain `rx.Params`, its `List()` slice, or the request context for a goroutine
+  that may outlive the handler. Copy the needed string values before starting
+  the goroutine, or call `router.DetachContext(req.Context())` while handling
+  the request and pass the returned context to the goroutine. `DetachContext`
+  clones route params and pattern and removes the request's cancellation and
+  deadline; see its GoDoc.
 - The matched route pattern (e.g. `"/users/:id"`) is set on `req.Pattern` and
   in context via `rx.PatternFromContext(req.Context())`, so metrics and
   logging middleware can read the route template directly.
@@ -181,8 +190,88 @@ Router behavior:
   automatic `OPTIONS`, or path-cleaning redirects. To run middleware for every
   request (such as CORS, panic recovery, rate limiting, or full access logging),
   wrap the router itself: `handler := globalMiddleware(r)`.
+- Complete router registration and mounting sequentially in one goroutine
+  before serving requests concurrently. `Handle`, `Use`, group registration,
+  and `Mount` are not thread-safe. After setup, `ServeHTTP` reads the route
+  tables and eagerly built middleware chains without router-level locks, so
+  concurrent requests are safe. This contract applies to routers and groups;
+  it does not change the `Tree` concurrency contract described below.
 - Options: `WithNotFound`, `WithMethodNotAllowed`, `WithTreeOptions`,
   `WithoutAutoOptions`, `WithoutHeadFallback`, `WithoutPathCleaning`.
+
+### Router Registration and Request Order
+
+Registration order controls middleware order, but it does not determine which
+matching route wins. Routes are stored in one radix tree per HTTP method, not
+in a list that is searched from first registration to last.
+
+#### Base router: registration
+
+1. `Handle` (and shortcuts such as `GET`) validates the method and handler, then
+   inserts the pattern into that method's tree. The router creates each tree
+   with `rx.WithoutLocking()`, so finish all registration before serving.
+2. The tree stores path segments as static, `:param`, and `*catchAll` branches.
+   The tree structure is updated as patterns are added; there is no separate
+   first-registered or last-registered route priority.
+3. Registering a duplicate pattern or a conflicting wildcard shape panics.
+   Use `Set` on a standalone `rx.Tree` when replacing an existing value is
+   intended; router registration uses add semantics.
+4. Each `r.Use(mw...)` appends non-nil middleware to the global middleware
+   sequence. The router rebuilds the handler chain during setup. Middleware
+   executes in the order it was passed to `Use`, then the matched route handler.
+   For example, `Use(A, B)` runs `A` before `B`.
+
+#### Base router: request dispatch and priority
+
+For each request, the router processes the request in this order:
+
+1. Reject unsafe path characters; then, by default, clean a non-canonical path
+   and redirect before routing. These responses do not run `r.Use` middleware.
+2. Look up the request method's tree. For `HEAD`, try an explicit `HEAD` route
+   first, then fall back to the `GET` tree unless `WithoutHeadFallback()` was
+   set.
+3. Within a method tree, path matching prefers a matching static branch over
+   `:param`, and `:param` over `*catchAll`. If a preferred branch cannot match
+   the rest of the path, matching backtracks to the next branch. Thus a static
+   route can win regardless of whether it was registered before or after a
+   matching wildcard route.
+4. On a match, the router sets `req.Pattern`, `Request.PathValue`, and the
+   parameter context, then runs global middleware in registration order and
+   calls the matched handler. Global middleware is post-routing: it does not
+   run for 404, 405, automatic OPTIONS, or path-cleaning redirects.
+5. If the path exists only under other methods, the router returns 405 with a
+   sorted `Allow` header (or calls the configured 405 handler). An OPTIONS
+   request gets automatic 204 plus `Allow` when enabled, unless an explicit
+   OPTIONS route matched in step 2. Otherwise the router calls the configured
+   not-found handler or returns 404.
+
+#### Groups: registration and middleware order
+
+A `Group` is a registration helper, not a separate request dispatcher. Its
+routes are joined with the group's prefix and inserted into the owning router's
+method trees. For example, `r.Group("/api").GET("/users/:id", h)` registers
+`GET /api/users/:id` in the same tree that `r.GET` uses.
+
+1. `r.Group(prefix, mw...)` creates a group with the joined prefix and a copy of
+   the middleware passed to it. `g.Group(prefix, mw...)` joins another prefix
+   and copies the parent group's current middleware followed by the new
+   middleware.
+2. `g.Use(mw...)` appends middleware for routes and sub-groups registered
+   afterward. It does not change handlers already registered through `g`.
+3. `g.Handle` joins the prefix to the route pattern, then wraps the handler with
+   the group's middleware. Middleware executes in registration order, followed
+   by the route handler. For nested groups, inherited middleware runs before
+   middleware added by the inner group.
+4. When the owning router receives a matching request, its `r.Use` chain runs
+   first, followed by the route's group middleware from outer group to inner
+   group, then the handler. Route priority is still determined by the radix
+   tree rules above, not by group creation or registration order.
+
+For a mounted sub-router, the receiving router's global middleware runs first,
+then middleware on the destination group used for the mount, then the mounted
+router's global middleware, then middleware attached to the source route's
+groups, and finally the handler. Mounting propagates routes into the receiving
+router during setup; it does not add a separate runtime priority tier.
 
 ### Grouping, Mounting, and Bulk Routes
 
@@ -193,7 +282,8 @@ Router behavior:
 - **Live sub-router mount:** `r.Mount("/api", sub)` and `g.Mount(sub)` propagate
   existing and subsequently registered routes on `sub` (along with `sub.Use`
   middleware) into the parent router, keeping `req.PathValue` and `req.Pattern`
-  available in parent middleware.
+  available in parent middleware. Mount and any later setup registration must
+  finish before concurrent serving begins.
 - **Standalone groups:** `router.NewGroup("/users", mw...)` creates a
   standalone `*Group` that can be attached live to a `*Router` or another
   `*Group` via `AddGroup(groups...)`.
@@ -216,8 +306,10 @@ mainAPI.Group("/v1").AddGroup(admin)
 
 ## Behavior notes
 
-- `WithCaseInsensitive` is ASCII-only. Wildcard keys are stored lowercased;
-  `Params.Get` first tries an exact match, then an ASCII case-insensitive one.
+- `WithCaseInsensitive` is ASCII-only. Wildcard names keep the casing used at
+  registration, so `req.PathValue("userID")` matches a pattern registered as
+  `/users/:userID`; `Params.Get` first tries an exact match, then an ASCII
+  case-insensitive one.
 - `WithIgnoreTrailingSlash` normalizes before matching, so `/users/` and
   `/users` are the same route. It also changes catch-all edges such as
   `/files/`, which becomes `/files`.
@@ -229,8 +321,12 @@ mainAPI.Group("/v1").AddGroup(admin)
   `400 Bad Request`. Pass `router.WithoutPathCleaning()` if you need raw
   uncleaned path matching; routing then uses the raw path and never redirects.
 - A `Tree` must not be copied after first use (it contains a mutex).
-- Registration is normally done at startup. The internal `RWMutex` nevertheless
-  makes concurrent `Lookup` and `Add`/`Set` calls safe.
+- `Tree` registration is normally done at startup. The internal `RWMutex`
+  nevertheless makes concurrent `Lookup` and `Add`/`Set` calls safe.
+- `Router` and `Group` do not synchronize registration. Build the complete
+  route and middleware configuration in a single goroutine before serving
+  concurrently. Once setup is complete, router serving is read-only; multiple
+  requests can share the same router safely.
 
 ## Performance
 

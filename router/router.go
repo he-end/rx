@@ -10,7 +10,10 @@
 //	http.ListenAndServe(":8080", r)
 //
 // Captured wildcards are available through Request.PathValue and through
-// rx.ParamsFromContext.
+// rx.ParamsFromContext. Params in the request context are backed by pooled
+// storage and are valid only until ServeHTTP returns. A handler that starts a
+// goroutine must copy needed values before returning, or use DetachContext to
+// carry cloned params into that goroutine.
 //
 // Route, middleware, group, and mount setup is not thread-safe. Complete it
 // sequentially in one goroutine before serving concurrent HTTP requests. The
@@ -126,7 +129,10 @@ func WithoutPathCleaning() Option {
 	return func(r *Router) { r.disablePathCleaning = true }
 }
 
-// New returns a Router configured with opts.
+// New returns a Router configured with opts. For matched routes, ServeHTTP
+// stores captured wildcards in the request context and Request.PathValue.
+// Context params are backed by pooled storage and must not be retained after
+// ServeHTTP returns; use DetachContext for asynchronous work.
 func New(opts ...Option) *Router {
 	r := &Router{}
 	for _, opt := range opts {
@@ -603,7 +609,8 @@ func (r *Router) serveNotFound(w http.ResponseWriter, req *http.Request, h http.
 
 // DetachContext returns a copy of ctx detached from parent cancellation and
 // deadlines, carrying cloned route params and pattern that are safe to retain
-// across goroutines after ServeHTTP returns.
+// across goroutines after ServeHTTP returns. Call it while handling the
+// request, before ServeHTTP returns. It preserves other context values.
 func DetachContext(ctx context.Context) context.Context {
 	if ctx == nil {
 		return context.Background()
