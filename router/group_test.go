@@ -126,11 +126,11 @@ func TestGroupMiddlewareAndOrder(t *testing.T) {
 		t.Fatalf("order = %v, want %v", order, want)
 	}
 
-	// 404 must not invoke group or global middleware.
+	// 404 runs global middleware but not route-level group middleware.
 	order = nil
 	rec = do(r, "GET", "/api/v1/missing")
-	if rec.Code != http.StatusNotFound || len(order) != 0 {
-		t.Fatalf("404 code=%d order=%v", rec.Code, order)
+	if rec.Code != http.StatusNotFound || strings.Join(order, ",") != "global:" {
+		t.Fatalf("404 code=%d order=%v, want 404 [global:]", rec.Code, order)
 	}
 }
 

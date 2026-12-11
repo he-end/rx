@@ -132,11 +132,19 @@ func TestHeadFallback(t *testing.T) {
 }
 
 func TestAutoOptions(t *testing.T) {
-	r := router.New()
+	// Automatic OPTIONS is opt-in.
+	disabled := router.New()
+	disabled.GET("/a", writeString("a"))
+	rec := do(disabled, "OPTIONS", "/a")
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("default OPTIONS code = %d, want 405", rec.Code)
+	}
+
+	r := router.New(router.WithAutoOptions())
 	r.GET("/a", writeString("a"))
 	r.POST("/a", writeString("a"))
 
-	rec := do(r, "OPTIONS", "/a")
+	rec = do(r, "OPTIONS", "/a")
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("code = %d", rec.Code)
 	}
@@ -152,11 +160,65 @@ func TestAutoOptions(t *testing.T) {
 		t.Fatalf("explicit OPTIONS = %d %q", rec.Code, rec.Body.String())
 	}
 
-	disabled := router.New(router.WithoutAutoOptions())
-	disabled.GET("/a", writeString("a"))
-	rec = do(disabled, "OPTIONS", "/a")
-	if rec.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("disabled OPTIONS code = %d", rec.Code)
+	hidden := router.New(router.WithAutoOptions(), router.WithoutAllowHeader())
+	hidden.GET("/a", writeString("a"))
+	rec = do(hidden, "OPTIONS", "/a")
+	if rec.Code != http.StatusNoContent || rec.Header().Get("Allow") != "" {
+		t.Fatalf("hidden OPTIONS = %d Allow=%q", rec.Code, rec.Header().Get("Allow"))
+	}
+	rec = do(hidden, "POST", "/a")
+	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "" {
+		t.Fatalf("hidden 405 = %d Allow=%q", rec.Code, rec.Header().Get("Allow"))
+	}
+}
+
+func TestMiddlewareWrapsUnmatchedResponses(t *testing.T) {
+	var seen []string
+	r := router.New(router.WithAutoOptions())
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			seen = append(seen, req.Method)
+			next.ServeHTTP(w, req)
+		})
+	})
+	r.GET("/a", writeString("a"))
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		code   int
+	}{
+		{http.MethodOptions, "/a", http.StatusNoContent},
+		{http.MethodPost, "/a", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/missing", http.StatusNotFound},
+	} {
+		if rec := do(r, tc.method, tc.path); rec.Code != tc.code {
+			t.Fatalf("%s %s = %d, want %d", tc.method, tc.path, rec.Code, tc.code)
+		}
+	}
+
+	if got := strings.Join(seen, ","); got != "OPTIONS,POST,GET" {
+		t.Fatalf("middleware calls = %q, want OPTIONS,POST,GET", got)
+	}
+}
+
+func TestMiddlewareCanShortCircuitAutoOptions(t *testing.T) {
+	r := router.New(router.WithAutoOptions())
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.Method == http.MethodOptions {
+				w.Header().Set("Access-Control-Allow-Origin", "*")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			next.ServeHTTP(w, req)
+		})
+	})
+	r.GET("/a", writeString("a"))
+
+	rec := do(r, http.MethodOptions, "/a")
+	if rec.Code != http.StatusOK || rec.Header().Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("preflight = %d ACAO=%q", rec.Code, rec.Header().Get("Access-Control-Allow-Origin"))
 	}
 }
 
@@ -191,8 +253,8 @@ func TestMiddleware(t *testing.T) {
 
 	order = nil
 	do(r, "GET", "/missing")
-	if len(order) != 0 {
-		t.Fatalf("middleware ran on 404: %v", order)
+	if strings.Join(order, ",") != "a:,b" {
+		t.Fatalf("middleware order on 404 = %v, want [a: b]", order)
 	}
 }
 
@@ -603,7 +665,7 @@ func TestWorstCasePathsAndCleaning(t *testing.T) {
 
 func TestWorstCase405AndOptions(t *testing.T) {
 	var mwCalled int
-	r := router.New()
+	r := router.New(router.WithAutoOptions())
 	r.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			mwCalled++
@@ -618,7 +680,8 @@ func TestWorstCase405AndOptions(t *testing.T) {
 	r.GET("/items/:id", writeString("get"))
 	r.HandleFunc("PURGE", "/items/:id", writeString("purge"))
 
-	// 405 on wildcard path: sorted Allow header includes HEAD fallback, middleware not called.
+	// 405 on a wildcard path: sorted Allow header includes the HEAD fallback and
+	// global middleware still runs.
 	rec := do(r, "TRACE", "/items/123")
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("code = %d, want 405", rec.Code)
@@ -627,28 +690,31 @@ func TestWorstCase405AndOptions(t *testing.T) {
 	if got := rec.Header().Get("Allow"); got != wantAllow {
 		t.Fatalf("Allow = %q, want %q", got, wantAllow)
 	}
-	if mwCalled != 0 {
-		t.Fatalf("middleware called %d times on 405", mwCalled)
+	if mwCalled != 1 {
+		t.Fatalf("middleware called %d times on 405, want 1", mwCalled)
 	}
 
-	// Auto OPTIONS on wildcard path returns 204 without running middleware.
+	// Auto OPTIONS on a wildcard path returns 204 and also runs middleware.
 	rec = do(r, http.MethodOptions, "/items/123")
 	if rec.Code != http.StatusNoContent || rec.Header().Get("Allow") != wantAllow {
 		t.Fatalf("OPTIONS = %d Allow=%q", rec.Code, rec.Header().Get("Allow"))
 	}
-	if mwCalled != 0 {
-		t.Fatalf("middleware called %d times on auto-OPTIONS", mwCalled)
+	if mwCalled != 2 {
+		t.Fatalf("middleware called %d times on auto-OPTIONS, want 2", mwCalled)
 	}
 
-	// OPTIONS on unknown path returns 404, not 204.
+	// OPTIONS on an unknown path returns 404 and runs middleware.
 	rec = do(r, http.MethodOptions, "/unknown")
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("OPTIONS /unknown = %d, want 404", rec.Code)
 	}
+	if mwCalled != 3 {
+		t.Fatalf("middleware called %d times on 404, want 3", mwCalled)
+	}
 
 	// HEAD fallback invokes middleware and preserves params/pattern.
 	rec = do(r, http.MethodHead, "/items/123")
-	if rec.Code != 200 || mwCalled != 1 {
+	if rec.Code != 200 || mwCalled != 4 {
 		t.Fatalf("HEAD fallback code=%d mwCalled=%d", rec.Code, mwCalled)
 	}
 }

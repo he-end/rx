@@ -37,6 +37,10 @@
 // This registers GET /api/users/:id. Group.Use adds middleware for routes
 // registered afterward; Group.Group creates a nested prefix.
 //
+// Global middleware registered with Use runs after route lookup and also wraps
+// 404, 405, and automatic OPTIONS responses. Automatic OPTIONS is disabled by
+// default; enable it with WithAutoOptions.
+//
 // By default, non-canonical request paths are answered with a 308 redirect to
 // the cleaned path instead of being routed directly, and paths containing ASCII
 // control characters or backslashes are rejected with 400. See WithoutPathCleaning.
@@ -76,7 +80,8 @@ type Router struct {
 	notFound         http.Handler
 	methodNotAllowed http.Handler
 
-	disableAutoOptions  bool
+	autoOptions         bool
+	disableAllowHeader  bool
 	disableHeadFallback bool
 	disablePathCleaning bool
 }
@@ -99,7 +104,8 @@ func WithNotFound(h http.Handler) Option {
 }
 
 // WithMethodNotAllowed sets the handler used when the path matches a route
-// registered for a different method. The Allow header is always set.
+// registered for a different method. The Allow header is set unless
+// WithoutAllowHeader is used.
 func WithMethodNotAllowed(h http.Handler) Option {
 	return func(r *Router) { r.methodNotAllowed = h }
 }
@@ -109,10 +115,27 @@ func WithTreeOptions(opts ...rx.Option) Option {
 	return func(r *Router) { r.treeOpts = append(r.treeOpts, opts...) }
 }
 
-// WithoutAutoOptions disables the automatic OPTIONS response (204 plus an
-// Allow header). OPTIONS requests then fall through to the 405 handler.
+// WithAutoOptions enables the automatic OPTIONS response: a 204 plus an Allow
+// header when the path matches a route registered for another method. It is
+// disabled by default so the router does not implicitly advertise the method
+// set of a path.
+func WithAutoOptions() Option {
+	return func(r *Router) { r.autoOptions = true }
+}
+
+// WithoutAutoOptions is retained for backward compatibility. Automatic OPTIONS
+// responses are now disabled by default, so this option is a no-op.
+//
+// Deprecated: automatic OPTIONS is opt-in; use WithAutoOptions to enable it.
 func WithoutAutoOptions() Option {
-	return func(r *Router) { r.disableAutoOptions = true }
+	return func(r *Router) {}
+}
+
+// WithoutAllowHeader suppresses the Allow header on 405 and automatic OPTIONS
+// responses. This is non-standard (RFC 9110 requires Allow on 405) but avoids
+// disclosing the set of methods supported by a path.
+func WithoutAllowHeader() Option {
+	return func(r *Router) { r.disableAllowHeader = true }
 }
 
 // WithoutHeadFallback disables serving a GET handler for HEAD requests when no
@@ -144,9 +167,12 @@ func New(opts ...Option) *Router {
 }
 
 // Use appends middleware to the global chain. Middleware runs after routing, so
-// it can read wildcards with Request.PathValue or rx.ParamsFromContext. It does
-// not run for 404 and 405 responses. Call Use sequentially during setup, before
-// serving concurrent requests; registration is not thread-safe.
+// it can read wildcards with Request.PathValue or rx.ParamsFromContext. It also
+// runs for 404, 405, and automatic OPTIONS responses; PathValue and Params are
+// empty for those unmatched responses. Path-cleaning redirects and unsafe-path
+// rejections happen before the chain and do not run middleware. Call Use
+// sequentially during setup, before serving concurrent requests; registration
+// is not thread-safe.
 func (r *Router) Use(mw ...Middleware) {
 	for _, f := range mw {
 		if f != nil {
@@ -461,18 +487,33 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.serve(w, req, m, r.chain)
 		return
 	}
-	allow := r.allowedMethods(lookupPath, p)
-	if len(allow) > 0 {
-		if req.Method == http.MethodOptions && !r.disableAutoOptions {
-			allowValue := strings.Join(allow, ", ")
-			w.Header().Set("Allow", allowValue)
+
+	// Unmatched responses go through the same global chain as matched routes so
+	// security headers, CORS, rate limiting, and logging apply to 404, 405, and
+	// automatic OPTIONS too. The 404/405/OPTIONS decision is deferred until the
+	// terminal handler runs, letting middleware short-circuit (for example a CORS
+	// preflight) before scanning every method tree.
+	r.serveChain(w, req, r.unmatchedHandler(lookupPath, p))
+}
+
+// unmatchedHandler resolves the response for a path that did not match the
+// request method. It runs inside the global middleware chain.
+func (r *Router) unmatchedHandler(path string, p *rx.Params) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		allow := r.allowedMethods(path, p)
+		if len(allow) == 0 {
+			r.serveNotFound(w, req, r.notFound)
+			return
+		}
+		if req.Method == http.MethodOptions && r.autoOptions {
+			if !r.disableAllowHeader {
+				w.Header().Set("Allow", strings.Join(allow, ", "))
+			}
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		r.serveMethodNotAllowed(w, req, allow, r.methodNotAllowed)
-		return
-	}
-	r.serveNotFound(w, req, r.notFound)
+	})
 }
 
 func (r *Router) serve(w http.ResponseWriter, req *http.Request, m rx.Match[http.Handler], chain http.Handler) {
@@ -592,7 +633,9 @@ func (r *Router) allowedMethods(path string, p *rx.Params) []string {
 }
 
 func (r *Router) serveMethodNotAllowed(w http.ResponseWriter, req *http.Request, allow []string, h http.Handler) {
-	w.Header().Set("Allow", strings.Join(allow, ", "))
+	if !r.disableAllowHeader {
+		w.Header().Set("Allow", strings.Join(allow, ", "))
+	}
 	if h != nil {
 		h.ServeHTTP(w, req)
 		return
