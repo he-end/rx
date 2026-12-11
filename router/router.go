@@ -410,8 +410,9 @@ func (r *Router) With(mw ...Middleware) *Group {
 
 // Mount mounts sub onto r under prefix. Existing and subsequently registered
 // routes on sub are propagated to r, and both r's and sub's middleware chains run
-// post-routing. Mount sequentially during setup in one goroutine, before serving
-// concurrent requests; mounting is not thread-safe.
+// post-routing. Mounting the same sub-router at the same prefix twice panics
+// with *DuplicateMountError. Mount sequentially during setup in one goroutine,
+// before serving concurrent requests; mounting is not thread-safe.
 func (r *Router) Mount(prefix string, sub *Router) {
 	r.Group(prefix).Mount(sub)
 }

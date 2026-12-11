@@ -170,43 +170,93 @@ func TestGroupMiddlewareOnly(t *testing.T) {
 	}
 }
 
-func TestGroupUseIsolation(t *testing.T) {
-	r := router.New()
-	var order []string
+func TestGroupUseOrder(t *testing.T) {
+	t.Run("Use before registration applies to later routes and sub-groups", func(t *testing.T) {
+		r := router.New()
+		var order []string
 
-	api := r.Group("/api", recordMW("base", &order))
-	api.GET("/before", func(w http.ResponseWriter, _ *http.Request) {
-		order = append(order, "before")
+		api := r.Group("/api", recordMW("base", &order))
+		api.Use(recordMW("late", &order))
+		api.GET("/after", func(w http.ResponseWriter, _ *http.Request) {
+			order = append(order, "after")
+		})
+		child := api.Group("/child", recordMW("child", &order))
+		child.GET("/item", func(w http.ResponseWriter, _ *http.Request) {
+			order = append(order, "item")
+		})
+
+		do(r, "GET", "/api/after")
+		if got := strings.Join(order, ","); got != "base,late,after" {
+			t.Fatalf("/api/after order = %v, want [base late after]", got)
+		}
+
+		order = nil
+		do(r, "GET", "/api/child/item")
+		if got := strings.Join(order, ","); got != "base,late,child,item" {
+			t.Fatalf("/api/child/item order = %v, want [base late child item]", got)
+		}
 	})
 
-	child := api.Group("/child", recordMW("child", &order))
-
-	// Mutating api after registering /before and creating child must not
-	// retroactively affect either of them.
-	api.Use(recordMW("late", &order))
-	api.GET("/after", func(w http.ResponseWriter, _ *http.Request) {
-		order = append(order, "after")
-	})
-	child.GET("/item", func(w http.ResponseWriter, _ *http.Request) {
-		order = append(order, "item")
+	t.Run("Use after route registration panics", func(t *testing.T) {
+		r := router.New()
+		api := r.Group("/api")
+		api.GET("/x", writeString("x"))
+		expectGroupStateError(t, "registering a route", func() {
+			api.Use(nil, recordMW("late", new([]string)))
+		})
 	})
 
-	do(r, "GET", "/api/before")
-	if strings.Join(order, ",") != "base,before" {
-		t.Fatalf("/api/before order = %v, want [base before]", order)
-	}
+	t.Run("Use after AddRoutes panics", func(t *testing.T) {
+		r := router.New()
+		api := r.Group("/api")
+		api.AddRoutes(router.Route{
+			Method:  http.MethodGet,
+			Pattern: "/x",
+			Handler: writeString("x"),
+		})
+		expectGroupStateError(t, "registering a route", func() {
+			api.Use(recordMW("late", new([]string)))
+		})
+	})
 
-	order = nil
-	do(r, "GET", "/api/child/item")
-	if strings.Join(order, ",") != "base,child,item" {
-		t.Fatalf("/api/child/item order = %v, want [base child item]", order)
-	}
+	t.Run("Use after sub-group creation panics", func(t *testing.T) {
+		r := router.New()
+		api := r.Group("/api")
+		api.Group("/child")
+		expectGroupStateError(t, "creating a sub-group", func() {
+			api.Use(recordMW("late", new([]string)))
+		})
+	})
 
-	order = nil
-	do(r, "GET", "/api/after")
-	if strings.Join(order, ",") != "base,late,after" {
-		t.Fatalf("/api/after order = %v, want [base late after]", order)
-	}
+	t.Run("Use after Mount panics", func(t *testing.T) {
+		r := router.New()
+		sub := router.New()
+		sub.GET("/x", writeString("x"))
+		api := r.Group("/api")
+		api.Mount(sub)
+		expectGroupStateError(t, "mounting a sub-router", func() {
+			api.Use(recordMW("late", new([]string)))
+		})
+	})
+
+	t.Run("Use after AddGroup panics", func(t *testing.T) {
+		r := router.New()
+		sub := router.NewGroup("/sub")
+		sub.GET("/x", writeString("x"))
+		api := r.Group("/api")
+		api.AddGroup(sub)
+		expectGroupStateError(t, "mounting a sub-router", func() {
+			api.Use(recordMW("late", new([]string)))
+		})
+	})
+
+	t.Run("empty Use after seal is a no-op", func(t *testing.T) {
+		r := router.New()
+		api := r.Group("/api")
+		api.GET("/x", writeString("x"))
+		api.Use(nil)
+		api.Use()
+	})
 }
 
 func TestMount(t *testing.T) {

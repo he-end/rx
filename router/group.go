@@ -18,11 +18,17 @@ type Route struct {
 // Group registers routes sharing a path prefix and middleware chain. Group
 // registration and mounting are not thread-safe; finish setup sequentially in
 // one goroutine before serving concurrent requests.
+//
+// Group middleware is snapshotted when a route is registered, a sub-group is
+// created, or a router is mounted. Once any of those happens, calling Use on
+// the same group panics with *GroupStateError instead of silently leaving some
+// routes with a different middleware chain.
 type Group struct {
 	router     *Router
 	standalone *Router
 	prefix     string
 	mw         []Middleware
+	sealedBy   string
 }
 
 // NewGroup creates a standalone route group that can be populated with routes
@@ -35,7 +41,8 @@ func NewGroup(prefix string, mw ...Middleware) *Group {
 }
 
 // Group creates a sub-group by joining prefix onto g's prefix and copying g's
-// middleware followed by mw.
+// middleware followed by mw. Creating a sub-group seals g, because the child
+// snapshots the current middleware and later Use calls on g would not reach it.
 func (g *Group) Group(prefix string, mw ...Middleware) *Group {
 	if g == nil || g.router == nil {
 		panic("router: nil group router")
@@ -45,10 +52,12 @@ func (g *Group) Group(prefix string, mw ...Middleware) *Group {
 		nextPrefix = joinPrefix(g.prefix, prefix)
 	}
 	combined := cloneMiddleware(g.mw, mw...)
+	g.seal("creating a sub-group")
 	return &Group{
-		router: g.router,
-		prefix: nextPrefix,
-		mw:     combined,
+		router:     g.router,
+		standalone: g.standalone,
+		prefix:     nextPrefix,
+		mw:         combined,
 	}
 }
 
@@ -58,16 +67,36 @@ func (g *Group) With(mw ...Middleware) *Group {
 }
 
 // Use appends middleware to g for routes and sub-groups registered afterward.
+// It must be called before registering any route, creating a sub-group, or
+// mounting a router on g; otherwise it panics with *GroupStateError. Use with
+// no non-nil middleware is a no-op and does not panic.
+//
 // Call it sequentially during setup before serving concurrent requests;
 // registration is not thread-safe.
 func (g *Group) Use(mw ...Middleware) {
 	if g == nil || g.router == nil {
 		panic("router: nil group router")
 	}
+	effective := make([]Middleware, 0, len(mw))
 	for _, f := range mw {
 		if f != nil {
-			g.mw = append(g.mw, f)
+			effective = append(effective, f)
 		}
+	}
+	if len(effective) == 0 {
+		return
+	}
+	if g.sealedBy != "" {
+		panic(&GroupStateError{Op: "Use", Prefix: g.prefix, Reason: g.sealedBy})
+	}
+	g.mw = append(g.mw, effective...)
+}
+
+// seal records why g's middleware snapshot is now fixed. The first reason is
+// kept so the panic message points at the operation that caused the seal.
+func (g *Group) seal(reason string) {
+	if g.sealedBy == "" {
+		g.sealedBy = reason
 	}
 }
 
@@ -90,6 +119,7 @@ func (g *Group) register(method, pattern string, h http.Handler) {
 		panic(fmt.Sprintf("router: nil handler for %s %s", method, pattern))
 	}
 	g.router.register(method, joinPrefix(g.prefix, pattern), wrapHandler(h, g.mw))
+	g.seal("registering a route")
 }
 
 // HandleFunc registers h for method and pattern under g's prefix and middleware.
@@ -167,8 +197,16 @@ type mountedRoute struct {
 
 // Mount mounts sub onto g. Existing and subsequently registered routes on sub
 // are propagated to g, and sub's global middleware chain runs inside g's
-// middleware. Mount is not thread-safe; call it sequentially during setup in
-// one goroutine before serving concurrent requests.
+// middleware. Mounting seals g: call Use before Mount so existing and future
+// propagated routes share the same middleware snapshot.
+//
+// Mounting the same sub-router at the same prefix twice panics with
+// *DuplicateMountError. Mounting a router onto its own group (self-mount) is
+// treated as a one-time snapshot: routes registered on the router after the
+// self-mount are not propagated.
+//
+// Mount is not thread-safe; call it sequentially during setup in one goroutine
+// before serving concurrent requests.
 func (g *Group) Mount(sub *Router) {
 	if g == nil || g.router == nil {
 		panic("router: nil group router")
@@ -182,12 +220,7 @@ func (g *Group) Mount(sub *Router) {
 		panic("router: cyclic mount")
 	}
 
-	collected, attached := sub.attachMountTarget(g, selfMount)
-	if !attached {
-		// The same router is already mounted at this prefix. Live propagation
-		// keeps it in sync, so re-attaching would only duplicate routes.
-		return
-	}
+	collected := sub.attachMountTarget(g, selfMount)
 
 	if !selfMount {
 		// If registration fails, remove the target again so a failed Mount does
@@ -203,6 +236,9 @@ func (g *Group) Mount(sub *Router) {
 		// registering anything, so conflicts panic without partial state.
 		g.validateCollected(collected)
 
+		// Existing routes and every later live propagation read g.mw, so freeze
+		// the snapshot now: a later Use would apply only to new routes.
+		g.seal("mounting a sub-router")
 		for _, rt := range collected {
 			g.register(rt.method, rt.pattern, sub.liveHandler(rt.handler))
 		}
@@ -211,21 +247,24 @@ func (g *Group) Mount(sub *Router) {
 	}
 
 	g.validateCollected(collected)
+	g.seal("mounting a sub-router")
 	for _, rt := range collected {
 		g.register(rt.method, rt.pattern, rt.handler)
 	}
 }
 
 // attachMountTarget collects sub's routes and records g as a mount target.
-// It reports false when g is already attached at the same (router, prefix) target.
-func (r *Router) attachMountTarget(g *Group, selfMount bool) ([]mountedRoute, bool) {
+// Mounting the same router at the same (normalized) prefix twice is a setup
+// error: silently ignoring the second call would drop that group's middleware,
+// while attaching it twice would duplicate every route. Panic instead.
+func (r *Router) attachMountTarget(g *Group, selfMount bool) []mountedRoute {
 	if !selfMount {
 		prefix := strings.TrimRight(g.prefix, "/")
 		for _, t := range r.mountTargets {
 			// Prefixes that differ only by trailing slashes resolve to the same
 			// routes, so treat them as the same mount target.
 			if t.router == g.router && strings.TrimRight(t.prefix, "/") == prefix {
-				return nil, false
+				panic(&DuplicateMountError{Prefix: g.prefix})
 			}
 		}
 	}
@@ -233,7 +272,7 @@ func (r *Router) attachMountTarget(g *Group, selfMount bool) ([]mountedRoute, bo
 	if !selfMount {
 		r.mountTargets = append(r.mountTargets, g)
 	}
-	return collected, true
+	return collected
 }
 
 // detachMountTarget removes g from r's mount targets after a failed Mount.
