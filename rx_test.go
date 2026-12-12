@@ -558,6 +558,61 @@ func TestParamsAPI(t *testing.T) {
 	}
 }
 
+func TestParamsRangeAndAll(t *testing.T) {
+	tr := rx.New[string]()
+	mustAdd(t, tr, "/a/:x/b/:y", "v")
+	m, ok := tr.Lookup("/a/1/b/2")
+	if !ok {
+		t.Fatal("expected match")
+	}
+	p := m.Params
+
+	var keys, values []string
+	p.Range(func(key, value string) bool {
+		keys = append(keys, key)
+		values = append(values, value)
+		return true
+	})
+	if len(keys) != 2 || keys[0] != "x" || keys[1] != "y" {
+		t.Fatalf("Range keys = %v", keys)
+	}
+	if len(values) != 2 || values[0] != "1" || values[1] != "2" {
+		t.Fatalf("Range values = %v", values)
+	}
+
+	var visited int
+	p.Range(func(_, _ string) bool {
+		visited++
+		return false
+	})
+	if visited != 1 {
+		t.Fatalf("Range early stop visited %d params", visited)
+	}
+
+	p.Range(nil) // must not panic
+
+	got := map[string]string{}
+	for key, value := range p.All() {
+		got[key] = value
+	}
+	if !equalMap(got, map[string]string{"x": "1", "y": "2"}) {
+		t.Fatalf("All() = %v", got)
+	}
+
+	var empty rx.Params
+	called := false
+	empty.Range(func(_, _ string) bool {
+		called = true
+		return true
+	})
+	for range empty.All() {
+		called = true
+	}
+	if called {
+		t.Fatal("empty Params yielded values")
+	}
+}
+
 func TestParamsContext(t *testing.T) {
 	tr := rx.New[string]()
 	mustAdd(t, tr, "/u/:id", "v")

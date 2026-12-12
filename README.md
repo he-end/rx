@@ -117,9 +117,17 @@ m, ok := tree.Lookup("/users/42")
 m.Params.Get("id")          // "" when absent
 m.Params.Lookup("id")       // (value, ok)
 m.Params.Has("id")
-m.Params.List()             // []Param{{Key, Value}}
+m.Params.List()             // []Param{{Key, Value}}; borrowed, do not modify
+m.Params.Range(func(key, value string) bool { return true })
+for key, value := range m.Params.All() {
+	_, _ = key, value // iterate without exposing the backing slice
+}
 m.Params.Map()              // map[string]string, nil when empty
 ```
+
+Prefer `Range` or `All` when iterating: unlike `List`, they never hand out the
+backing slice, so callers cannot corrupt the `Params` seen by later middleware,
+and the yielded strings stay valid after `ServeHTTP` returns.
 
 `Params` and the matched route pattern can travel through a context:
 
@@ -186,7 +194,8 @@ Router behavior:
   the goroutine, or call `router.DetachContext(req.Context())` while handling
   the request and pass the returned context to the goroutine. `DetachContext`
   clones route params and pattern and removes the request's cancellation and
-  deadline; see its GoDoc.
+  deadline; see its GoDoc. Use `Params.Range` or `Params.All` instead of
+  `Params.List` when iterating, since they never expose the backing slice.
 - The matched route pattern (e.g. `"/users/:id"`) is set on `req.Pattern` and
   in context via `rx.PatternFromContext(req.Context())`, so metrics and
   logging middleware can read the route template directly.
