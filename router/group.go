@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+
+	"github.com/hend/rx"
 )
 
 // Route describes a single route registration for AddRoutes.
@@ -32,7 +34,8 @@ type Group struct {
 }
 
 // NewGroup creates a standalone route group that can be populated with routes
-// and attached to a Router or another Group via AddGroup.
+// and attached to a Router or another Group via AddGroup. A non-empty prefix
+// must be an absolute path pattern; invalid prefixes panic at creation time.
 func NewGroup(prefix string, mw ...Middleware) *Group {
 	r := New()
 	g := r.Group(prefix, mw...)
@@ -41,15 +44,23 @@ func NewGroup(prefix string, mw ...Middleware) *Group {
 }
 
 // Group creates a sub-group by joining prefix onto g's prefix and copying g's
-// middleware followed by mw. Creating a sub-group seals g, because the child
-// snapshots the current middleware and later Use calls on g would not reach it.
+// middleware followed by mw. A non-empty prefix must be an absolute path
+// pattern; invalid prefixes panic at creation time. Creating a sub-group seals
+// g, because the child snapshots the current middleware and later Use calls on
+// g would not reach it.
 func (g *Group) Group(prefix string, mw ...Middleware) *Group {
 	if g == nil || g.router == nil {
 		panic("router: nil group router")
 	}
 	nextPrefix := g.prefix
 	if prefix != "" {
+		if err := validateGroupPrefix(prefix); err != nil {
+			panic(err)
+		}
 		nextPrefix = joinPrefix(g.prefix, prefix)
+	}
+	if err := validateGroupPrefix(nextPrefix); err != nil {
+		panic(err)
 	}
 	combined := cloneMiddleware(g.mw, mw...)
 	g.seal("creating a sub-group")
@@ -59,6 +70,21 @@ func (g *Group) Group(prefix string, mw ...Middleware) *Group {
 		prefix:     nextPrefix,
 		mw:         combined,
 	}
+}
+
+// validateGroupPrefix requires a group prefix to be an absolute path pattern.
+// An empty prefix is the documented middleware-only/root group form.
+func validateGroupPrefix(prefix string) error {
+	if prefix == "" {
+		return nil
+	}
+	if prefix[0] != '/' {
+		return fmt.Errorf("router: invalid group prefix %q: prefix must start with \"/\"", prefix)
+	}
+	if err := rx.New[http.Handler]().CanAdd(prefix); err != nil {
+		return fmt.Errorf("router: invalid group prefix %q: %w", prefix, err)
+	}
+	return nil
 }
 
 // With creates a middleware-only sub-group with the same path prefix as g.
@@ -108,7 +134,7 @@ func (g *Group) Handle(method, pattern string, h http.Handler) {
 	if h == nil {
 		panic(fmt.Sprintf("router: nil handler for %s %s", method, pattern))
 	}
-	if method == "" || strings.ContainsAny(method, " \t\r\n") {
+	if !validHTTPMethod(method) {
 		panic(fmt.Sprintf("router: invalid HTTP method %q", method))
 	}
 	g.register(method, pattern, h)
