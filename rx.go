@@ -18,9 +18,8 @@ type Tree[T any] struct {
 type Map = Tree[any]
 
 type config struct {
-	caseInsensitive     bool
-	ignoreTrailingSlash bool
-	noLock              bool
+	caseInsensitive bool
+	noLock          bool
 }
 
 // Option configures a Tree created by New.
@@ -39,12 +38,6 @@ func WithoutLocking() Option {
 // must be called with that name; Params.Get still accepts any casing.
 func WithCaseInsensitive() Option {
 	return func(c *config) { c.caseInsensitive = true }
-}
-
-// WithIgnoreTrailingSlash treats a pattern or lookup path with a single
-// trailing slash the same as one without it. The root path "/" is unaffected.
-func WithIgnoreTrailingSlash() Option {
-	return func(c *config) { c.ignoreTrailingSlash = true }
 }
 
 // New returns an empty Tree configured with opts.
@@ -185,9 +178,6 @@ func (t *Tree[T]) normalizePattern(pattern string) (string, error) {
 	if t.config.caseInsensitive {
 		path = asciiLower(path)
 	}
-	if t.config.ignoreTrailingSlash {
-		path = trimTrailingSlash(path)
-	}
 	return path, nil
 }
 
@@ -217,14 +207,9 @@ func (t *Tree[T]) lookup(path string, buf []Param) (Match[T], bool) {
 	if t.root == nil || path == "" || path[0] != '/' {
 		return Match[T]{}, false
 	}
-	subject := path
 	mp := path
 	if t.config.caseInsensitive {
 		mp = asciiLower(mp)
 	}
-	if t.config.ignoreTrailingSlash {
-		mp = trimTrailingSlash(mp)
-		subject = subject[:len(mp)]
-	}
-	return matchNode(t.root, subject, mp, buf)
+	return matchNode(t.root, path, mp, buf)
 }

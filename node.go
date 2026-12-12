@@ -338,13 +338,6 @@ func asciiLower(s string) string {
 	return s
 }
 
-func trimTrailingSlash(path string) string {
-	if len(path) > 1 && path[len(path)-1] == '/' {
-		return path[:len(path)-1]
-	}
-	return path
-}
-
 func validatePattern(pattern string) error {
 	if pattern == "" {
 		return &InvalidPatternError{Pattern: pattern, Reason: "pattern is empty"}

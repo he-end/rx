@@ -42,8 +42,11 @@
 // default; enable it with WithAutoOptions.
 //
 // By default, non-canonical request paths are answered with a 308 redirect to
-// the cleaned path instead of being routed directly, and paths containing ASCII
-// control characters or backslashes are rejected with 400. See WithoutPathCleaning.
+// the cleaned path instead of being routed directly, paths containing ASCII
+// control characters or backslashes are rejected with 400, and a path whose
+// only difference from a registered route is a single trailing slash is
+// redirected to the registered form (301 for GET, 307 otherwise). See
+// WithoutPathCleaning and WithoutTrailingSlashRedirect.
 package router
 
 import (
@@ -84,6 +87,10 @@ type Router struct {
 	disableAllowHeader  bool
 	disableHeadFallback bool
 	disablePathCleaning bool
+	// disableTrailingSlashRedirect turns off the Gin-style 301/307 redirect
+	// that sends "/users/" to "/users" (or vice versa) when only the other form
+	// is registered.
+	disableTrailingSlashRedirect bool
 }
 
 var paramsPool = sync.Pool{
@@ -150,6 +157,15 @@ func WithoutHeadFallback() Option {
 // 400 Bad Request.
 func WithoutPathCleaning() Option {
 	return func(r *Router) { r.disablePathCleaning = true }
+}
+
+// WithoutTrailingSlashRedirect disables the default redirect that canonicalizes
+// a request path whose only difference from a registered route is a single
+// trailing slash. By default a GET receives 301 and other methods receive 307
+// (like Gin's RedirectTrailingSlash); when disabled those requests fall through
+// to the 404/405 handlers instead.
+func WithoutTrailingSlashRedirect() Option {
+	return func(r *Router) { r.disableTrailingSlashRedirect = true }
 }
 
 // New returns a Router configured with opts. For matched routes, ServeHTTP
@@ -464,6 +480,12 @@ func (r *Router) AddRoutes(routes ...Route) {
 // pre-routing ACL checks and reverse proxies that inspect the raw path in sync
 // with the path the router actually matches. Paths containing ASCII control
 // characters or backslashes are rejected with 400 Bad Request.
+//
+// When the request method has no route at the exact path but does have one with
+// a single trailing slash added or removed, ServeHTTP redirects to that form:
+// 301 for GET and 307 for other methods. This matches Gin's
+// RedirectTrailingSlash behavior and can be disabled with
+// WithoutTrailingSlashRedirect.
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if req.URL == nil {
 		http.NotFound(w, req)
@@ -486,6 +508,25 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if m, ok := r.lookup(req.Method, lookupPath, p); ok {
 		r.serve(w, req, m, r.chain)
 		return
+	}
+
+	// Gin-style trailing-slash canonicalization: if the same method matches the
+	// path with a single trailing slash added or removed, redirect instead of
+	// serving both forms. Like Gin, GET uses 301 and other methods use 307, no
+	// redirect is attempted for CONNECT or the root path, and only the requested
+	// method is considered so a path that exists solely under another method
+	// still reaches the 405 handler.
+	if req.Method != http.MethodConnect && !r.disableTrailingSlashRedirect {
+		if target, ok := trailingSlashRedirectPath(lookupPath); ok {
+			if _, found := r.lookup(req.Method, target, p); found {
+				code := http.StatusMovedPermanently
+				if req.Method != http.MethodGet {
+					code = http.StatusTemporaryRedirect
+				}
+				redirectPath(w, req, target, code)
+				return
+			}
+		}
 	}
 
 	// Unmatched responses go through the same global chain as matched routes so
@@ -554,17 +595,40 @@ func (r *Router) liveHandler(h http.Handler) http.Handler {
 }
 
 // redirectCleanPath answers req with a permanent redirect to the cleaned path,
-// preserving the query string. The redirect target is always relative so a
-// programmatically supplied URL.Host cannot turn it into an open redirect.
+// preserving the query string.
 func redirectCleanPath(w http.ResponseWriter, req *http.Request, clean string) {
+	redirectPath(w, req, clean, http.StatusPermanentRedirect)
+}
+
+// trailingSlashRedirectPath returns path with a single trailing slash added or
+// removed. The root path and paths ending in an empty segment ("//", "/a//")
+// report false: they are distinct resources, not trailing-slash variants.
+func trailingSlashRedirectPath(path string) (string, bool) {
+	if len(path) <= 1 {
+		return "", false
+	}
+	if path[len(path)-1] == '/' {
+		if path[len(path)-2] == '/' {
+			return "", false
+		}
+		return path[:len(path)-1], true
+	}
+	return path + "/", true
+}
+
+// redirectPath answers req with a redirect to target, preserving the query
+// string. The redirect target is always relative so a programmatically supplied
+// URL.Host or URL.User cannot turn it into an open redirect.
+func redirectPath(w http.ResponseWriter, req *http.Request, target string, code int) {
 	u := *req.URL
 	u.Scheme = ""
 	u.Host = ""
+	u.User = nil
 	u.Opaque = ""
 	u.Fragment = ""
-	u.Path = clean
+	u.Path = target
 	u.RawPath = ""
-	http.Redirect(w, req, u.String(), http.StatusPermanentRedirect)
+	http.Redirect(w, req, u.String(), code)
 }
 
 // hasUnsafePathChar reports whether p contains an ASCII control character or a
