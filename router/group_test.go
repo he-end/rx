@@ -965,3 +965,38 @@ func TestLiveRegistrationTransitiveDiamondWildcardConflict(t *testing.T) {
 		t.Fatalf("root GET /x/1/users = %d, want 404 (route was registered partially before the panic)", rec.Code)
 	}
 }
+
+func TestGroupCatchAllPrefixRejected(t *testing.T) {
+	// A catch-all as a group prefix used to be accepted at creation and then
+	// panic at the first route registration, because every joined pattern
+	// would place segments after the catch-all. It must fail at creation.
+	cases := map[string]func(){
+		"router group":     func() { router.New().Group("/api/*rest") },
+		"standalone group": func() { router.NewGroup("/api/*rest") },
+		"catch-all only":   func() { router.New().Group("/*rest") },
+		"nested group":     func() { router.New().Group("/api").Group("/*rest") },
+		"mount prefix":     func() { router.New().Mount("/api/*rest", router.New()) },
+		"param then catch": func() { router.New().Group("/:id/*rest") },
+		"with after catch": func() { router.New().Group("/api/*rest").With() },
+	}
+	for name, fn := range cases {
+		t.Run(name, func(t *testing.T) {
+			panicked := func() (p bool) {
+				defer func() { p = recover() != nil }()
+				fn()
+				return false
+			}()
+			if !panicked {
+				t.Fatal("expected panic creating a group with a catch-all prefix")
+			}
+		})
+	}
+
+	// Param prefixes remain valid and usable.
+	r := router.New()
+	orgs := r.Group("/orgs/:id")
+	orgs.GET("/users", writeString("ok"))
+	if rec := do(r, http.MethodGet, "/orgs/7/users"); rec.Code != 200 || rec.Body.String() != "ok" {
+		t.Fatalf("GET /orgs/7/users = %d %q, want 200 ok", rec.Code, rec.Body.String())
+	}
+}

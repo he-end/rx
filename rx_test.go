@@ -1228,6 +1228,35 @@ func TestCanAddAndLookupInto(t *testing.T) {
 	}
 }
 
+func TestCaseInsensitiveStaticLookupNoAlloc(t *testing.T) {
+	tr := rx.New[string](rx.WithCaseInsensitive(), rx.WithoutLocking())
+	mustAdd(t, tr, "/health", "ok")
+	mustAdd(t, tr, "/users/me", "me")
+	mustAdd(t, tr, "/users/:id", "user")
+
+	// Wildcard values keep the lookup's original casing under CI.
+	m, ok := tr.Lookup("/USERS/AbC")
+	if !ok || m.Value != "user" || m.Params.Get("id") != "AbC" {
+		t.Fatalf("CI param lookup = %+v, %v", m, ok)
+	}
+
+	// Static CI lookups over an uppercase path must not allocate a lowered
+	// copy of the path (previously one alloc per method tree scanned).
+	allocs := testing.AllocsPerRun(50, func() {
+		got, found := tr.Lookup("/HEALTH")
+		if !found || got.Value != "ok" {
+			t.Fatalf("Lookup(/HEALTH) = %+v, %v", got, found)
+		}
+		got, found = tr.Lookup("/Users/Me")
+		if !found || got.Value != "me" {
+			t.Fatalf("Lookup(/Users/Me) = %+v, %v", got, found)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("case-insensitive static lookup allocs = %v, want 0", allocs)
+	}
+}
+
 func equalMap(a, b map[string]string) bool {
 	if len(a) != len(b) {
 		return false

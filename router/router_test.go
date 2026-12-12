@@ -1,9 +1,12 @@
 package router_test
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -173,6 +176,95 @@ func TestHeadFallbackSuppressesBodyForMiddleware(t *testing.T) {
 	rec = do(r, http.MethodGet, "/a")
 	if rec.Body.String() != "middleware-bodyhandler-body" {
 		t.Fatalf("GET body = %q", rec.Body.String())
+	}
+}
+
+type hijackFakeWriter struct {
+	header   http.Header
+	hijacked bool
+}
+
+func (f *hijackFakeWriter) Header() http.Header {
+	if f.header == nil {
+		f.header = make(http.Header)
+	}
+	return f.header
+}
+
+func (f *hijackFakeWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (f *hijackFakeWriter) WriteHeader(int)             {}
+func (f *hijackFakeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	f.hijacked = true
+	return nil, nil, errors.New("hijacked by test")
+}
+
+func TestHeadFallbackOptionalInterfaces(t *testing.T) {
+	var flusherOK, readerFromOK bool
+	r := router.New()
+	r.GET("/a", func(w http.ResponseWriter, _ *http.Request) {
+		_, flusherOK = w.(http.Flusher)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		_, readerFromOK = w.(io.ReaderFrom)
+		// Hide WriterTo so io.Copy takes the ReadFrom fast path.
+		n, err := io.Copy(w, struct{ io.Reader }{strings.NewReader("copied-body")})
+		if err != nil {
+			t.Errorf("io.Copy error = %v", err)
+		}
+		w.Header().Set("X-Copied", fmt.Sprint(n))
+	})
+
+	rec := do(r, http.MethodHead, "/a")
+	if rec.Code != 200 || rec.Body.Len() != 0 {
+		t.Fatalf("HEAD fallback = %d %q, want 200 and empty body", rec.Code, rec.Body.String())
+	}
+	if !flusherOK || !readerFromOK {
+		t.Fatalf("optional interfaces on HEAD fallback writer: Flusher=%v ReaderFrom=%v, want both true", flusherOK, readerFromOK)
+	}
+	if !rec.Flushed {
+		t.Fatal("Flush on HEAD fallback writer did not reach the underlying writer")
+	}
+	if got := rec.Header().Get("X-Copied"); got != fmt.Sprint(len("copied-body")) {
+		t.Fatalf("ReadFrom copied count = %q, want %d", got, len("copied-body"))
+	}
+
+	// Hijack delegates to an underlying http.Hijacker.
+	fake := &hijackFakeWriter{}
+	hijackHandler := router.New()
+	hijackHandler.GET("/a", func(w http.ResponseWriter, _ *http.Request) {
+		h, ok := w.(http.Hijacker)
+		w.Header().Set("X-Hijacker", fmt.Sprint(ok))
+		if ok {
+			_, _, err := h.Hijack()
+			w.Header().Set("X-Hijack-Err", fmt.Sprint(err))
+		}
+	})
+	hijackHandler.ServeHTTP(fake, httptest.NewRequest(http.MethodHead, "/a", nil))
+	if !fake.hijacked {
+		t.Fatal("Hijack on HEAD fallback writer did not delegate to the underlying hijacker")
+	}
+	if got := fake.header.Get("X-Hijack-Err"); got != "hijacked by test" {
+		t.Fatalf("hijack error = %q, want delegation to underlying hijacker", got)
+	}
+
+	// Without underlying support, Hijack and Push report ErrNotSupported
+	// instead of failing type assertions.
+	unsupported := router.New()
+	unsupported.GET("/a", func(w http.ResponseWriter, _ *http.Request) {
+		if h, ok := w.(http.Hijacker); ok {
+			_, _, err := h.Hijack()
+			w.Header().Set("X-Hijack-Unsupported", fmt.Sprint(errors.Is(err, http.ErrNotSupported)))
+		}
+		if p, ok := w.(http.Pusher); ok {
+			err := p.Push("/style.css", nil)
+			w.Header().Set("X-Push-Unsupported", fmt.Sprint(errors.Is(err, http.ErrNotSupported)))
+		}
+	})
+	rec = do(unsupported, http.MethodHead, "/a")
+	if rec.Header().Get("X-Hijack-Unsupported") != "true" || rec.Header().Get("X-Push-Unsupported") != "true" {
+		t.Fatalf("unsupported optional interfaces = hijack %q push %q, want both true",
+			rec.Header().Get("X-Hijack-Unsupported"), rec.Header().Get("X-Push-Unsupported"))
 	}
 }
 
@@ -569,6 +661,27 @@ func TestRoutePattern(t *testing.T) {
 		if mwPattern != tc.want || mwCtxPattern != tc.want {
 			t.Fatalf("GET %s middleware got (%q, %q), want %q", tc.path, mwPattern, mwCtxPattern, tc.want)
 		}
+	}
+}
+
+func TestEscapedSlashRoutesOnDecodedPath(t *testing.T) {
+	// Documented deviation from net/http ServeMux: routing uses the decoded
+	// req.URL.Path, so %2F acts as a separator and never reaches a :param as
+	// a literal slash. This test locks that behavior in place.
+	r := router.New()
+	r.GET("/a/:x/:id", func(w http.ResponseWriter, req *http.Request) {
+		fmt.Fprintf(w, "param:%s", req.PathValue("id"))
+	})
+	r.GET("/a/b/c", writeString("static"))
+
+	rec := do(r, http.MethodGet, "/a/b%2fc")
+	if rec.Code != 200 || rec.Body.String() != "static" {
+		t.Fatalf("GET /a/b%%2fc = %d %q, want static /a/b/c handler (decoded-path routing)", rec.Code, rec.Body.String())
+	}
+
+	rec = do(r, http.MethodGet, "/a/b%2fd")
+	if rec.Code != 200 || rec.Body.String() != "param:d" {
+		t.Fatalf("GET /a/b%%2fd = %d %q, want param handler with id=d", rec.Code, rec.Body.String())
 	}
 }
 
