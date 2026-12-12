@@ -345,6 +345,11 @@ func validatePattern(pattern string) error {
 	if pattern[0] != '/' {
 		return &InvalidPatternError{Pattern: pattern, Reason: `pattern must start with "/"`}
 	}
+	for i := range pattern {
+		if c := pattern[i]; c < 0x20 || c == 0x7f || c == '\\' {
+			return &InvalidPatternError{Pattern: pattern, Reason: "pattern contains a control character or backslash"}
+		}
+	}
 	if strings.ContainsAny(pattern, "?#") {
 		return &InvalidPatternError{Pattern: pattern, Reason: "pattern must not contain a query or fragment"}
 	}
@@ -360,6 +365,9 @@ func validatePattern(pattern string) error {
 				continue
 			}
 			return &InvalidPatternError{Pattern: pattern, Reason: "empty path segment"}
+		}
+		if seg == "." || seg == ".." {
+			return &InvalidPatternError{Pattern: pattern, Reason: "dot path segments are not allowed"}
 		}
 		switch seg[0] {
 		case ':':
