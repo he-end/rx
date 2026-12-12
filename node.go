@@ -224,8 +224,11 @@ func insertStatic[T any](n *node[T], text string) *node[T] {
 }
 
 // matchNode matches p against n. subj is the original-case slice of the lookup
-// path with the same length as p, used to recover wildcard values.
-func matchNode[T any](n *node[T], subj, p string, params []Param) (Match[T], bool) {
+// path with the same length as p, used to recover wildcard values. When ci is
+// true, static prefixes are compared ASCII case-insensitively instead of
+// matching against a lowered copy of the whole path, so case-insensitive
+// lookups never allocate merely to normalize the lookup path.
+func matchNode[T any](n *node[T], subj, p string, params []Param, ci bool) (Match[T], bool) {
 	if n.kind == kindParam {
 		end := len(p)
 		if i := strings.IndexByte(p, '/'); i >= 0 {
@@ -237,7 +240,14 @@ func matchNode[T any](n *node[T], subj, p string, params []Param) (Match[T], boo
 		params = append(params, Param{Key: n.name, Value: subj[:end]})
 		subj, p = subj[end:], p[end:]
 	} else {
-		if len(p) < len(n.prefix) || p[:len(n.prefix)] != n.prefix {
+		if len(p) < len(n.prefix) {
+			return Match[T]{}, false
+		}
+		if ci {
+			if !asciiEqualFold(p[:len(n.prefix)], n.prefix) {
+				return Match[T]{}, false
+			}
+		} else if p[:len(n.prefix)] != n.prefix {
 			return Match[T]{}, false
 		}
 		subj, p = subj[len(n.prefix):], p[len(n.prefix):]
@@ -253,13 +263,17 @@ func matchNode[T any](n *node[T], subj, p string, params []Param) (Match[T], boo
 		return Match[T]{}, false
 	}
 
-	if i := strings.IndexByte(n.indices, p[0]); i >= 0 {
-		if m, ok := matchNode(n.children[i], subj, p, params); ok {
+	first := p[0]
+	if ci {
+		first = asciiLowerByte(first)
+	}
+	if i := strings.IndexByte(n.indices, first); i >= 0 {
+		if m, ok := matchNode(n.children[i], subj, p, params, ci); ok {
 			return m, true
 		}
 	}
 	if n.param != nil {
-		if m, ok := matchNode(n.param, subj, p, params); ok {
+		if m, ok := matchNode(n.param, subj, p, params, ci); ok {
 			return m, true
 		}
 	}
@@ -321,6 +335,13 @@ func lcp(a, b string) int {
 		i++
 	}
 	return i
+}
+
+func asciiLowerByte(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
 }
 
 func asciiLower(s string) string {
