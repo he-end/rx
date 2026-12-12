@@ -410,6 +410,89 @@ func TestMount(t *testing.T) {
 	})
 }
 
+func TestMountRejectsConflictingOptions(t *testing.T) {
+	customNotFound := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTeapot)
+	})
+
+	t.Run("explicit sub-router options conflict", func(t *testing.T) {
+		cases := []struct {
+			name string
+			sub  *router.Router
+			want string
+		}{
+			{"path cleaning", router.New(router.WithoutPathCleaning()), "WithoutPathCleaning"},
+			{"head fallback", router.New(router.WithoutHeadFallback()), "WithoutHeadFallback"},
+			{"auto options", router.New(router.WithAutoOptions()), "WithAutoOptions"},
+			{"allow header", router.New(router.WithoutAllowHeader()), "WithoutAllowHeader"},
+			{"trailing slash", router.New(router.WithoutTrailingSlashRedirect()), "WithoutTrailingSlashRedirect"},
+			{"tree options", router.New(router.WithTreeOptions(rx.WithCaseInsensitive())), "WithTreeOptions"},
+			{"not found", router.New(router.WithNotFound(customNotFound)), "WithNotFound"},
+			{"method not allowed", router.New(router.WithMethodNotAllowed(customNotFound)), "WithMethodNotAllowed"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				expectMountOptionError(t, []string{tc.want}, func() {
+					router.New().Mount("/api", tc.sub)
+				})
+			})
+		}
+	})
+
+	t.Run("matching explicit options mount", func(t *testing.T) {
+		sub := router.New(
+			router.WithoutPathCleaning(),
+			router.WithAutoOptions(),
+			router.WithTreeOptions(rx.WithCaseInsensitive()),
+			router.WithNotFound(customNotFound),
+		)
+		sub.GET("/ping", writeString("pong"))
+
+		root := router.New(
+			router.WithoutPathCleaning(),
+			router.WithAutoOptions(),
+			router.WithTreeOptions(rx.WithCaseInsensitive()),
+			router.WithNotFound(customNotFound),
+		)
+		root.Mount("/api", sub)
+
+		rec := do(root, http.MethodGet, "/api/PING")
+		if rec.Code != 200 || rec.Body.String() != "pong" {
+			t.Fatalf("GET /api/PING = %d %q", rec.Code, rec.Body.String())
+		}
+		rec = do(root, http.MethodPost, "/api/ping")
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("POST /api/ping = %d, want 405", rec.Code)
+		}
+	})
+
+	t.Run("default sub-router adopts parent options", func(t *testing.T) {
+		sub := router.New()
+		sub.GET("/ping", writeString("pong"))
+
+		root := router.New(router.WithoutPathCleaning(), router.WithAutoOptions())
+		root.Mount("/api", sub)
+
+		if rec := do(root, http.MethodGet, "/api/ping"); rec.Code != 200 {
+			t.Fatalf("GET /api/ping = %d", rec.Code)
+		}
+		// Parent behavior applies: automatic OPTIONS is enabled.
+		if rec := do(root, http.MethodOptions, "/api/ping"); rec.Code != http.StatusNoContent {
+			t.Fatalf("OPTIONS /api/ping = %d, want 204", rec.Code)
+		}
+	})
+
+	t.Run("self mount ignores option check", func(t *testing.T) {
+		r := router.New(router.WithoutPathCleaning())
+		r.GET("/ping", writeString("pong"))
+		r.Group("/v1").Mount(r)
+
+		if rec := do(r, http.MethodGet, "/v1/ping"); rec.Code != 200 {
+			t.Fatalf("GET /v1/ping = %d", rec.Code)
+		}
+	})
+}
+
 func TestNewGroupAndAddGroup(t *testing.T) {
 	var order []string
 

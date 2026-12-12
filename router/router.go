@@ -57,6 +57,7 @@ import (
 	"fmt"
 	"net/http"
 	"path"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -78,6 +79,7 @@ type routeKey struct{}
 type Router struct {
 	trees        map[string]*rx.Tree[http.Handler]
 	treeOpts     []rx.Option
+	treeOptsSet  bool
 	mountTargets []*Group
 
 	chain http.Handler
@@ -94,6 +96,18 @@ type Router struct {
 	// that sends "/users/" to "/users" (or vice versa) when only the other form
 	// is registered.
 	disableTrailingSlashRedirect bool
+
+	// Explicit-option bookkeeping. Mount re-registers the sub-router's routes
+	// into this router's trees and serves them with this router's settings, so
+	// a sub-router option that cannot be carried over is a mount conflict
+	// rather than a silent override. Defaults set by New leave these false.
+	autoOptionsSet      bool
+	allowHeaderSet      bool
+	headFallbackSet     bool
+	pathCleaningSet     bool
+	trailingSlashSet    bool
+	notFoundSet         bool
+	methodNotAllowedSet bool
 }
 
 var paramsPool = sync.Pool{
@@ -110,19 +124,31 @@ type Option func(*Router)
 
 // WithNotFound sets the handler used when no route matches the request path.
 func WithNotFound(h http.Handler) Option {
-	return func(r *Router) { r.notFound = h }
+	return func(r *Router) {
+		r.notFound = h
+		r.notFoundSet = true
+	}
 }
 
 // WithMethodNotAllowed sets the handler used when the path matches a route
 // registered for a different method. The Allow header is set unless
 // WithoutAllowHeader is used.
 func WithMethodNotAllowed(h http.Handler) Option {
-	return func(r *Router) { r.methodNotAllowed = h }
+	return func(r *Router) {
+		r.methodNotAllowed = h
+		r.methodNotAllowedSet = true
+	}
 }
 
 // WithTreeOptions applies opts to every rx.Tree created by the Router.
 func WithTreeOptions(opts ...rx.Option) Option {
-	return func(r *Router) { r.treeOpts = append(r.treeOpts, opts...) }
+	return func(r *Router) {
+		if len(opts) == 0 {
+			return
+		}
+		r.treeOpts = append(r.treeOpts, opts...)
+		r.treeOptsSet = true
+	}
 }
 
 // WithAutoOptions enables the automatic OPTIONS response: a 204 plus an Allow
@@ -130,7 +156,10 @@ func WithTreeOptions(opts ...rx.Option) Option {
 // disabled by default so the router does not implicitly advertise the method
 // set of a path.
 func WithAutoOptions() Option {
-	return func(r *Router) { r.autoOptions = true }
+	return func(r *Router) {
+		r.autoOptions = true
+		r.autoOptionsSet = true
+	}
 }
 
 // WithoutAutoOptions is retained for backward compatibility. Automatic OPTIONS
@@ -145,13 +174,19 @@ func WithoutAutoOptions() Option {
 // responses. This is non-standard (RFC 9110 requires Allow on 405) but avoids
 // disclosing the set of methods supported by a path.
 func WithoutAllowHeader() Option {
-	return func(r *Router) { r.disableAllowHeader = true }
+	return func(r *Router) {
+		r.disableAllowHeader = true
+		r.allowHeaderSet = true
+	}
 }
 
 // WithoutHeadFallback disables serving a GET handler for HEAD requests when no
 // HEAD handler exists.
 func WithoutHeadFallback() Option {
-	return func(r *Router) { r.disableHeadFallback = true }
+	return func(r *Router) {
+		r.disableHeadFallback = true
+		r.headFallbackSet = true
+	}
 }
 
 // WithoutPathCleaning disables automatic cleaning of request URL paths
@@ -161,7 +196,10 @@ func WithoutHeadFallback() Option {
 // collapses "//". Paths containing ASCII control characters or backslashes are
 // still rejected with 400 Bad Request.
 func WithoutPathCleaning() Option {
-	return func(r *Router) { r.disablePathCleaning = true }
+	return func(r *Router) {
+		r.disablePathCleaning = true
+		r.pathCleaningSet = true
+	}
 }
 
 // WithoutTrailingSlashRedirect disables the default redirect that canonicalizes
@@ -170,7 +208,10 @@ func WithoutPathCleaning() Option {
 // (like Gin's RedirectTrailingSlash); when disabled those requests fall through
 // to the 404/405 handlers instead.
 func WithoutTrailingSlashRedirect() Option {
-	return func(r *Router) { r.disableTrailingSlashRedirect = true }
+	return func(r *Router) {
+		r.disableTrailingSlashRedirect = true
+		r.trailingSlashSet = true
+	}
 }
 
 // New returns a Router configured with opts. For matched routes, ServeHTTP
@@ -233,6 +274,67 @@ func (r *Router) newTree(noLock bool) *rx.Tree[http.Handler] {
 		opts = append(opts, rx.WithoutLocking())
 	}
 	return rx.New[http.Handler](opts...)
+}
+
+// mountOptionConflicts lists the options sub explicitly configured differently
+// from r. Mount copies sub's routes into r's trees and serves them with r's
+// settings, so those options could not take effect; reporting them is better
+// than silently replacing them. Options left at their defaults on sub are not
+// conflicts: the receiving router's behavior applies, which is the documented
+// mount semantics.
+func (r *Router) mountOptionConflicts(sub *Router) []string {
+	var conflicts []string
+	check := func(name string, configured, differs bool) {
+		if configured && differs {
+			conflicts = append(conflicts, name)
+		}
+	}
+
+	check("WithAutoOptions", sub.autoOptionsSet, sub.autoOptions != r.autoOptions)
+	check("WithoutAllowHeader", sub.allowHeaderSet, sub.disableAllowHeader != r.disableAllowHeader)
+	check("WithoutHeadFallback", sub.headFallbackSet, sub.disableHeadFallback != r.disableHeadFallback)
+	check("WithoutPathCleaning", sub.pathCleaningSet, sub.disablePathCleaning != r.disablePathCleaning)
+	check("WithoutTrailingSlashRedirect", sub.trailingSlashSet, sub.disableTrailingSlashRedirect != r.disableTrailingSlashRedirect)
+	if sub.treeOptsSet && !sameTreeOptions(sub.treeOpts, r.treeOpts) {
+		conflicts = append(conflicts, "WithTreeOptions")
+	}
+	if sub.notFoundSet && !sameHandler(sub.notFound, r.notFound) {
+		conflicts = append(conflicts, "WithNotFound")
+	}
+	if sub.methodNotAllowedSet && !sameHandler(sub.methodNotAllowed, r.methodNotAllowed) {
+		conflicts = append(conflicts, "WithMethodNotAllowed")
+	}
+	return conflicts
+}
+
+// sameHandler compares two handlers by function entry point. It can report two
+// distinct closures over the same function as equal, so a conflict may be
+// missed, but it never reports identical handlers as conflicting.
+func sameHandler(a, b http.Handler) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
+}
+
+// sameTreeOptions compares rx options by function entry point, the best
+// identity available for plain function values.
+func sameTreeOptions(a, b []rx.Option) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] == nil || b[i] == nil {
+			if a[i] != nil || b[i] != nil {
+				return false
+			}
+			continue
+		}
+		if reflect.ValueOf(a[i]).Pointer() != reflect.ValueOf(b[i]).Pointer() {
+			return false
+		}
+	}
+	return true
 }
 
 // Handle registers h for method and pattern. It panics when the method is
@@ -458,9 +560,11 @@ func (r *Router) With(mw ...Middleware) *Group {
 
 // Mount mounts sub onto r under prefix. Existing and subsequently registered
 // routes on sub are propagated to r, and both r's and sub's middleware chains run
-// post-routing. Mounting the same sub-router at the same prefix twice panics
-// with *DuplicateMountError. Mount sequentially during setup in one goroutine,
-// before serving concurrent requests; mounting is not thread-safe.
+// post-routing. Mounting a sub-router whose explicitly configured options
+// conflict with r's panics with *MountOptionError; see Group.Mount. Mounting the
+// same sub-router at the same prefix twice panics with *DuplicateMountError.
+// Mount sequentially during setup in one goroutine, before serving concurrent
+// requests; mounting is not thread-safe.
 func (r *Router) Mount(prefix string, sub *Router) {
 	r.Group(prefix).Mount(sub)
 }
@@ -521,8 +625,8 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	p := paramsPool.Get().(*rx.Params)
 	defer putParams(p)
 
-	if m, ok := r.lookup(req.Method, lookupPath, p); ok {
-		r.serve(w, req, m, r.chain)
+	if m, ok, headFallback := r.lookup(req.Method, lookupPath, p); ok {
+		r.serve(w, req, m, r.chain, headFallback)
 		return
 	}
 
@@ -534,7 +638,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	// still reaches the 405 handler.
 	if req.Method != http.MethodConnect && !r.disableTrailingSlashRedirect {
 		if target, ok := trailingSlashRedirectPath(lookupPath); ok {
-			if _, found := r.lookup(req.Method, target, p); found {
+			if _, found, _ := r.lookup(req.Method, target, p); found {
 				code := http.StatusMovedPermanently
 				if req.Method != http.MethodGet {
 					code = http.StatusTemporaryRedirect
@@ -573,7 +677,13 @@ func (r *Router) unmatchedHandler(path string, p *rx.Params) http.Handler {
 	})
 }
 
-func (r *Router) serve(w http.ResponseWriter, req *http.Request, m rx.Match[http.Handler], chain http.Handler) {
+func (r *Router) serve(w http.ResponseWriter, req *http.Request, m rx.Match[http.Handler], chain http.Handler, headFallback bool) {
+	if headFallback {
+		// Serve the GET handler through a body-discarding writer so middleware
+		// downstream sees the same behavior as an explicit HEAD handler served
+		// by net/http, instead of receiving a fully written body.
+		w = headResponseWriter{ResponseWriter: w}
+	}
 	ctx := rx.WithPattern(req.Context(), m.Pattern)
 	if m.Params.Len() > 0 {
 		ctx = rx.WithParams(ctx, m.Params)
@@ -592,6 +702,22 @@ func (r *Router) serve(w http.ResponseWriter, req *http.Request, m rx.Match[http
 		return
 	}
 	chain.ServeHTTP(w, req)
+}
+
+// headResponseWriter discards body writes while preserving headers and status
+// for the HEAD fallback. Write reports the full length like net/http does for
+// HEAD, so handlers and middleware that check n or err behave normally.
+type headResponseWriter struct {
+	http.ResponseWriter
+}
+
+func (w headResponseWriter) Write(p []byte) (int, error) {
+	return len(p), nil
+}
+
+// Unwrap exposes the original writer to http.ResponseController.
+func (w headResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func (r *Router) serveChain(w http.ResponseWriter, req *http.Request, h http.Handler) {
@@ -674,21 +800,21 @@ func cleanPath(p string) string {
 	return np
 }
 
-func (r *Router) lookup(method, path string, p *rx.Params) (rx.Match[http.Handler], bool) {
+func (r *Router) lookup(method, path string, p *rx.Params) (rx.Match[http.Handler], bool, bool) {
 	if t := r.trees[method]; t != nil {
 		if m, ok := t.LookupInto(path, p); ok {
-			return m, true
+			return m, true, false
 		}
 	}
 
 	if method == http.MethodHead && !r.disableHeadFallback {
 		if t := r.trees[http.MethodGet]; t != nil {
 			if m, ok := t.LookupInto(path, p); ok {
-				return m, true
+				return m, true, true
 			}
 		}
 	}
-	return rx.Match[http.Handler]{}, false
+	return rx.Match[http.Handler]{}, false, false
 }
 
 func (r *Router) allowedMethods(path string, p *rx.Params) []string {
@@ -739,7 +865,7 @@ func DetachContext(ctx context.Context) context.Context {
 	if ctx == nil {
 		return context.Background()
 	}
-	
+
 	ctx = context.WithoutCancel(ctx)
 
 	p := rx.ParamsFromContext(ctx)

@@ -1,6 +1,9 @@
 package router
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // GroupStateError reports a Group.Use call made after the group's middleware
 // snapshot was already sealed by an earlier route registration, sub-group
@@ -32,5 +35,23 @@ func (e *DuplicateMountError) Error() string {
 	return fmt.Sprintf(
 		"router: sub-router is already mounted at prefix %q; mount each sub-router at a given prefix only once",
 		e.Prefix,
+	)
+}
+
+// MountOptionError reports a Mount that would silently replace router-level
+// options the sub-router explicitly configured. Mounted routes are registered in
+// the receiving router and served with its settings, so the sub-router's
+// conflicting options could not take effect; panicking keeps that from becoming
+// an unnoticed behavior change. Options left at their defaults on the
+// sub-router are fine and adopt the receiving router's behavior.
+type MountOptionError struct {
+	Prefix  string
+	Options []string
+}
+
+func (e *MountOptionError) Error() string {
+	return fmt.Sprintf(
+		"router: cannot mount sub-router at prefix %q with option(s) %s; configure the receiving router identically or leave the sub-router at defaults",
+		e.Prefix, strings.Join(e.Options, ", "),
 	)
 }

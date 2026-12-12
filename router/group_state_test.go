@@ -27,6 +27,24 @@ func expectGroupStateError(t *testing.T, wantReason string, fn func()) {
 	fn()
 }
 
+func expectMountOptionError(t *testing.T, wantOptions []string, fn func()) {
+	t.Helper()
+	defer func() {
+		recovered := recover()
+		if recovered == nil {
+			t.Fatal("expected panic")
+		}
+		err, ok := recovered.(*router.MountOptionError)
+		if !ok {
+			t.Fatalf("panic = %T(%v), want *router.MountOptionError", recovered, recovered)
+		}
+		if got := strings.Join(err.Options, ","); got != strings.Join(wantOptions, ",") {
+			t.Fatalf("conflicting options = %v, want %v (error: %v)", err.Options, wantOptions, err)
+		}
+	}()
+	fn()
+}
+
 func expectMountConflict(t *testing.T, wantPrefix string, fn func()) {
 	t.Helper()
 	defer func() {

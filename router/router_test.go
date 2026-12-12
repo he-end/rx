@@ -107,11 +107,19 @@ func TestMethodNotAllowed(t *testing.T) {
 
 func TestHeadFallback(t *testing.T) {
 	r := router.New()
-	r.GET("/a", writeString("body"))
+	r.GET("/a", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-From-Get", "kept")
+		io.WriteString(w, "body")
+	})
 
+	// The fallback must behave like an explicit HEAD handler: status and
+	// headers come from the GET handler, the body is discarded.
 	rec := do(r, "HEAD", "/a")
-	if rec.Code != 200 || rec.Body.String() != "body" {
-		t.Fatalf("HEAD fallback = %d %q", rec.Code, rec.Body.String())
+	if rec.Code != 200 || rec.Body.Len() != 0 {
+		t.Fatalf("HEAD fallback = %d %q, want 200 and empty body", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("X-From-Get"); got != "kept" {
+		t.Fatalf("HEAD fallback header = %q, want %q", got, "kept")
 	}
 
 	r.HEAD("/a", writeString("head"))
@@ -128,6 +136,43 @@ func TestHeadFallback(t *testing.T) {
 	}
 	if allow := rec.Header().Get("Allow"); allow != "GET" {
 		t.Fatalf("Allow = %q", allow)
+	}
+}
+
+func TestHeadFallbackSuppressesBodyForMiddleware(t *testing.T) {
+	r := router.New()
+	var middlewareBodies, handlerBodies int
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			n, err := w.Write([]byte("middleware-body"))
+			if err != nil {
+				t.Errorf("middleware write error = %v", err)
+			}
+			middlewareBodies += n
+			next.ServeHTTP(w, req)
+		})
+	})
+	r.GET("/a", func(w http.ResponseWriter, _ *http.Request) {
+		n, err := io.WriteString(w, "handler-body")
+		if err != nil {
+			t.Errorf("handler write error = %v", err)
+		}
+		handlerBodies += n
+	})
+
+	rec := do(r, http.MethodHead, "/a")
+	if got := rec.Body.Len(); got != 0 {
+		t.Fatalf("HEAD fallback body = %q, want empty", rec.Body.String())
+	}
+	if middlewareBodies != len("middleware-body") || handlerBodies != len("handler-body") {
+		t.Fatalf("writes seen by middleware/handler = %d/%d, want %d/%d",
+			middlewareBodies, handlerBodies, len("middleware-body"), len("handler-body"))
+	}
+
+	// A normal GET still writes the body.
+	rec = do(r, http.MethodGet, "/a")
+	if rec.Body.String() != "middleware-bodyhandler-body" {
+		t.Fatalf("GET body = %q", rec.Body.String())
 	}
 }
 

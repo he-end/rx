@@ -200,6 +200,14 @@ type mountedRoute struct {
 // middleware. Mounting seals g: call Use before Mount so existing and future
 // propagated routes share the same middleware snapshot.
 //
+// Mounted routes are registered in g's router, so that router's options decide
+// request behavior. A sub-router that explicitly configured a conflicting
+// option (WithAutoOptions, WithoutAllowHeader, WithoutHeadFallback,
+// WithoutPathCleaning, WithoutTrailingSlashRedirect, WithTreeOptions,
+// WithNotFound, or WithMethodNotAllowed) panics with *MountOptionError instead
+// of silently losing that configuration. Options left at their defaults on sub
+// adopt the receiving router's behavior.
+//
 // Mounting the same sub-router at the same prefix twice panics with
 // *DuplicateMountError. Mounting a router onto its own group (self-mount) is
 // treated as a one-time snapshot: routes registered on the router after the
@@ -218,6 +226,11 @@ func (g *Group) Mount(sub *Router) {
 	selfMount := g.router == sub
 	if !selfMount && wouldCycle(g.router, sub) {
 		panic("router: cyclic mount")
+	}
+	if !selfMount {
+		if conflicts := g.router.mountOptionConflicts(sub); len(conflicts) > 0 {
+			panic(&MountOptionError{Prefix: g.prefix, Options: conflicts})
+		}
 	}
 
 	collected := sub.attachMountTarget(g, selfMount)
