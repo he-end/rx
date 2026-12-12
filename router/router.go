@@ -411,7 +411,10 @@ func validHTTPMethod(method string) bool {
 
 // canRegisterSingle checks whether a single (method, pattern) route can be
 // registered on r and all transitive mount targets without allocating scratch
-// trees in the common non-diamond case.
+// trees in the common non-converging case. When mount paths converge on a
+// shared ancestor, each path checked in isolation can pass while their
+// combined patterns conflict at that ancestor, so validation falls back to
+// the flattened batch check in canRegisterRoutes.
 func (r *Router) canRegisterSingle(method, pattern string) error {
 	if err := r.canAcceptSingle(method, pattern); err != nil {
 		return err
@@ -419,31 +422,82 @@ func (r *Router) canRegisterSingle(method, pattern string) error {
 	if len(r.mountTargets) == 0 {
 		return nil
 	}
+	if r.mountGraphConverges() {
+		return r.canRegisterRoutes([]mountedRoute{{method: method, pattern: pattern}})
+	}
 	if len(r.mountTargets) == 1 {
 		g := r.mountTargets[0]
 		return g.router.canRegisterSingle(method, joinPrefix(g.prefix, pattern))
 	}
-
-	// If multiple targets point to the same destination router (diamond DAG),
-	// fall back to batch validation so prefixes are checked against each other.
-	seen := make(map[*Router]struct{}, len(r.mountTargets))
-	diamond := false
 	for _, g := range r.mountTargets {
-		if _, ok := seen[g.router]; ok {
-			diamond = true
-			break
+		if err := g.router.canRegisterSingle(method, joinPrefix(g.prefix, pattern)); err != nil {
+			return err
 		}
-		seen[g.router] = struct{}{}
 	}
-	if !diamond {
-		for _, g := range r.mountTargets {
-			if err := g.router.canRegisterSingle(method, joinPrefix(g.prefix, pattern)); err != nil {
-				return err
+	return nil
+}
+
+// mountGraphConverges reports whether any router reachable from r through
+// mount targets can be reached by more than one mount path. Such a router
+// receives one copy of a live registration per path, so all of those patterns
+// must be validated together. The mount graph is a DAG (Mount rejects
+// cycles), but the expanded set also keeps this walk finite if that invariant
+// is ever broken.
+func (r *Router) mountGraphConverges() bool {
+	arrivals := make(map[*Router]int)
+	expanded := make(map[*Router]bool)
+	queue := []*Router{r}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if expanded[cur] {
+			continue
+		}
+		expanded[cur] = true
+		for _, t := range cur.mountTargets {
+			arrivals[t.router]++
+			if arrivals[t.router] > 1 {
+				return true
 			}
+			queue = append(queue, t.router)
 		}
-		return nil
 	}
-	return r.canRegisterRoutes([]mountedRoute{{method: method, pattern: pattern}})
+	return false
+}
+
+// mountDestinations returns every pattern routes will occupy on r and on
+// every router reachable from r through mount targets, keyed by destination
+// router, with each mount prefix on the path joined in. A router reachable
+// by several paths appears once, carrying the patterns from all of them, so
+// validating that list against the router's existing tree catches conflicts
+// between sibling mount paths at their shared ancestor instead of letting
+// each path pass in isolation and collide during propagation.
+func (r *Router) mountDestinations(routes []mountedRoute) (map[*Router][]mountedRoute, []*Router) {
+	out := make(map[*Router][]mountedRoute)
+	var order []*Router
+	visiting := make(map[*Router]bool)
+	var visit func(cur *Router, rt mountedRoute)
+	visit = func(cur *Router, rt mountedRoute) {
+		if _, ok := out[cur]; !ok {
+			order = append(order, cur)
+		}
+		out[cur] = append(out[cur], rt)
+		if visiting[cur] {
+			return
+		}
+		visiting[cur] = true
+		for _, t := range cur.mountTargets {
+			visit(t.router, mountedRoute{
+				method:  rt.method,
+				pattern: joinPrefix(t.prefix, rt.pattern),
+			})
+		}
+		visiting[cur] = false
+	}
+	for _, rt := range routes {
+		visit(r, rt)
+	}
+	return out, order
 }
 
 func (r *Router) canAcceptSingle(method, pattern string) error {
@@ -454,9 +508,11 @@ func (r *Router) canAcceptSingle(method, pattern string) error {
 }
 
 // canRegisterRoutes reports whether routes can be registered on r (and on every
-// router r is transitively mounted onto) without conflicts. It uses scratch
-// trees only for the methods present in routes so the real route tables are
-// never mutated by validation.
+// router r is transitively mounted onto) without conflicts. Patterns are
+// flattened through the whole mount graph first (see mountDestinations), so a
+// router reached by several mount paths validates every pattern it would
+// receive in a single scratch tree. Only the methods present in routes get
+// scratch trees, and the real route tables are never mutated by validation.
 func (r *Router) canRegisterRoutes(routes []mountedRoute) error {
 	if len(routes) == 0 {
 		return nil
@@ -467,59 +523,38 @@ func (r *Router) canRegisterRoutes(routes []mountedRoute) error {
 		neededMethods[rt.method] = struct{}{}
 	}
 
-	scratch := make(map[string]*rx.Tree[http.Handler], len(neededMethods))
-	get := func(method string) *rx.Tree[http.Handler] {
-		t := scratch[method]
-		if t == nil {
-			t = r.newTree(true)
-			scratch[method] = t
-		}
-		return t
-	}
 	var probe http.Handler = http.NotFoundHandler()
-	for method := range neededMethods {
-		if t := r.trees[method]; t != nil {
-			var addErr error
-			t.Walk(func(pattern string, _ http.Handler) bool {
-				if err := get(method).TryAdd(pattern, probe); err != nil {
-					addErr = err
-					return false
+	destinations, order := r.mountDestinations(routes)
+	for _, dest := range order {
+		destRoutes := destinations[dest]
+		scratch := make(map[string]*rx.Tree[http.Handler], len(neededMethods))
+		get := func(method string) *rx.Tree[http.Handler] {
+			t := scratch[method]
+			if t == nil {
+				t = dest.newTree(true)
+				scratch[method] = t
+			}
+			return t
+		}
+		for method := range neededMethods {
+			if t := dest.trees[method]; t != nil {
+				var addErr error
+				t.Walk(func(pattern string, _ http.Handler) bool {
+					if err := get(method).TryAdd(pattern, probe); err != nil {
+						addErr = err
+						return false
+					}
+					return true
+				})
+				if addErr != nil {
+					return addErr
 				}
-				return true
-			})
-			if addErr != nil {
-				return addErr
 			}
 		}
-	}
-	for _, rt := range routes {
-		if err := get(rt.method).TryAdd(rt.pattern, probe); err != nil {
-			return err
-		}
-	}
-
-	if len(r.mountTargets) == 0 {
-		return nil
-	}
-
-	// Group routes per destination router so each router validates the full
-	// batch it will receive (a router may be reachable under several prefixes).
-	perRouter := make(map[*Router][]mountedRoute, len(r.mountTargets))
-	order := make([]*Router, 0, len(r.mountTargets))
-	for _, g := range r.mountTargets {
-		if _, ok := perRouter[g.router]; !ok {
-			order = append(order, g.router)
-		}
-		for _, rt := range routes {
-			perRouter[g.router] = append(perRouter[g.router], mountedRoute{
-				method:  rt.method,
-				pattern: joinPrefix(g.prefix, rt.pattern),
-			})
-		}
-	}
-	for _, target := range order {
-		if err := target.canRegisterRoutes(perRouter[target]); err != nil {
-			return err
+		for _, rt := range destRoutes {
+			if err := get(rt.method).TryAdd(rt.pattern, probe); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
