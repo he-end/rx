@@ -118,7 +118,8 @@ func (t *Tree[T]) Lookup(path string) (Match[T], bool) {
 
 // LookupInto resolves path like Lookup, reusing dst's backing slice when dst is
 // non-nil to avoid wildcard slice allocations. On return, dst holds the updated
-// buffer (still empty when no match or no wildcards).
+// buffer (still empty when no match or no wildcards). A nil dst behaves like
+// Lookup and is left untouched.
 func (t *Tree[T]) LookupInto(path string, dst *Params) (Match[T], bool) {
 	var buf []Param
 	if dst != nil {
@@ -133,11 +134,14 @@ func (t *Tree[T]) LookupInto(path string, dst *Params) (Match[T], bool) {
 		m, ok = t.lookup(path, buf)
 		t.mu.RUnlock()
 	}
-	if dst != nil && ok {
-		if m.Params.Len() > 0 {
+	if dst != nil {
+		if ok && m.Params.Len() > 0 {
 			dst.list = m.Params.list
 		} else {
-			m.Params.list = nil
+			dst.list = dst.list[:0]
+			if ok {
+				m.Params.list = nil
+			}
 		}
 	}
 	return m, ok
