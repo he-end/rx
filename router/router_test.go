@@ -816,12 +816,27 @@ func TestCloneContextAndAsyncSafety(t *testing.T) {
 	if router.DetachContext(nil) == nil {
 		t.Fatal("DetachContext(nil) returned nil")
 	}
-	bg := context.Background()
-	if router.CloneContext(bg) != bg {
-		t.Fatal("CloneContext without params should return ctx unchanged")
+	// DetachContext always returns a detached context, even when it carries no
+	// params: values are preserved and parent cancellation must not propagate.
+	type detachKey struct{}
+	bg := context.WithValue(context.Background(), detachKey{}, "kept")
+	detachedBg := router.CloneContext(bg)
+	if detachedBg == nil {
+		t.Fatal("CloneContext without params returned nil")
 	}
-	if router.DetachContext(bg) != bg {
-		t.Fatal("DetachContext without params should return ctx unchanged")
+	if got, _ := detachedBg.Value(detachKey{}).(string); got != "kept" {
+		t.Fatalf("CloneContext without params dropped value = %q", got)
+	}
+	if _, ok := detachedBg.Deadline(); ok {
+		t.Fatal("CloneContext without params kept a deadline")
+	}
+	{
+		cancelCtx, cancelNoParams := context.WithCancel(context.Background())
+		detachedNoParams := router.DetachContext(cancelCtx)
+		cancelNoParams()
+		if err := detachedNoParams.Err(); err != nil {
+			t.Fatalf("DetachContext without params not detached: %v", err)
+		}
 	}
 
 	// DetachContext must survive parent cancellation and subsequent pooled ServeHTTP calls.

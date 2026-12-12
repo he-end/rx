@@ -739,9 +739,9 @@ func DetachContext(ctx context.Context) context.Context {
 	if ctx == nil {
 		return context.Background()
 	}
-	if ctx.Done() != nil {
-		ctx = context.WithoutCancel(ctx)
-	}
+	
+	ctx = context.WithoutCancel(ctx)
+
 	p := rx.ParamsFromContext(ctx)
 	if p.Len() == 0 {
 		return ctx
