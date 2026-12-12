@@ -307,14 +307,31 @@ func (r *Router) mountOptionConflicts(sub *Router) []string {
 	return conflicts
 }
 
-// sameHandler compares two handlers by function entry point. It can report two
-// distinct closures over the same function as equal, so a conflict may be
-// missed, but it never reports identical handlers as conflicting.
+// sameHandler reports whether a and b configure the same handler. Comparable
+// handler values (pointer receivers, comparable struct values) are compared
+// by equality. Func, map, and slice handlers — which reflect cannot compare
+// with == — are compared by their reflect pointer (the function entry point
+// for closures), so two distinct closures over the same function may be
+// reported equal and a conflict missed; that direction is harmless. Any other
+// uncomparable handler value is reported as different rather than panicking
+// in reflect, keeping Mount failures a clear *MountOptionError.
 func sameHandler(a, b http.Handler) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
-	return reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Type() != vb.Type() {
+		return false
+	}
+	if va.Type().Comparable() {
+		return a == b
+	}
+	switch va.Kind() {
+	case reflect.Func, reflect.Map, reflect.Slice:
+		return va.Pointer() == vb.Pointer()
+	default:
+		return false
+	}
 }
 
 // sameTreeOptions compares rx options by function entry point, the best
