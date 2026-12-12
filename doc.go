@@ -27,6 +27,15 @@
 // "*name". Matching backtracks, so a static branch that fails deeper in the
 // tree still allows a sibling wildcard branch to match.
 //
+// Matching is exact: trailing slashes are significant. A lookup for "/users"
+// does not match a tree that only contains "/users/", and vice versa. The
+// catch-all pattern "/files/*name" requires the "/files/" prefix, so it matches
+// "/files/" (name == "/") but not "/files", and it captures trailing slashes
+// verbatim ("/files/a/" yields name == "/a/"). Empty path segments ("//",
+// "/a//") are matched literally rather than collapsed. Canonicalizing a
+// request URI (dot segments, duplicate slashes, trailing-slash redirects) is
+// the HTTP layer's job; package router implements it.
+//
 // By default, Tree is safe for concurrent use: registration methods (Add,
 // TryAdd, Set, TrySet) synchronize with each other and with lookups. Multiple
 // Lookup calls can run in parallel. This is useful when a tree may be updated

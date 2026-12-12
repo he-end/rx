@@ -101,6 +101,11 @@ func (t *Tree[T]) Set(pattern string, value T) {
 // Lookup resolves path and returns the matched value together with the captured
 // wildcards. It never panics and reports no match for empty paths or paths that
 // do not start with "/".
+//
+// Matching is exact: a trailing slash is part of the path, so "/users" and
+// "/users/" resolve different patterns, and empty segments ("//") are not
+// collapsed. Canonicalize a request URI before calling Lookup; package router
+// does this in its ServeHTTP implementation.
 func (t *Tree[T]) Lookup(path string) (Match[T], bool) {
 	if t.config.noLock {
 		return t.lookup(path, nil)

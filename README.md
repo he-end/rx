@@ -14,7 +14,8 @@ No third-party dependencies.
 - Generic `Tree[T]` plus `rx.Map` (`Tree[any]`) for map-style route tables.
 - `Tree` supports concurrent reads and serialized registration. The `router`
   package requires sequential setup before concurrent serving.
-- Optional ASCII case-insensitive matching and trailing-slash normalization.
+- Optional ASCII case-insensitive matching. Trailing slashes are significant;
+  the `router` package redirects between the two forms like Gin.
 - Ready-to-use `net/http` router with params in context and `Request.PathValue`.
 
 ## Install
@@ -83,6 +84,9 @@ Rules:
 - Wildcard names may contain letters, digits, `_`, `-`, and `.`.
 - Patterns must start with `/`, must not contain a query or fragment, and must
   not contain empty segments (`//`).
+- Trailing slashes are significant in `Tree`: `/users` and `/users/` are
+  separate patterns, and `/users/*rest` does not match `/users`. The `router`
+  package adds Gin-style redirects between the two forms.
 - Lookup never panics. Invalid patterns, wildcard name conflicts
   (`/u/:id` vs `/u/:name`), overlapping `:param` / `*catchAll`, and patterns that
   capture the same wildcard name twice (`/orgs/:id/users/:id`, including
@@ -92,7 +96,7 @@ Rules:
 ## API
 
 ```go
-tree := rx.New[any](rx.WithCaseInsensitive(), rx.WithIgnoreTrailingSlash())
+tree := rx.New[any](rx.WithCaseInsensitive())
 
 tree.TryAdd("/users/:id", v) // returns error
 tree.Add("/users/:id", v)    // panics on invalid/conflicting/duplicate patterns
@@ -161,10 +165,18 @@ Router behavior:
 
 - Supports arbitrary methods via `Handle`/`HandleFunc` plus shortcuts
   `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`.
-- Returns `405` with an `Allow` header when the path exists under another method.
+- Returns `405` with an `Allow` header when the path exists under another
+  method (unless `WithoutAllowHeader()` is set).
+- Redirects between `/users` and `/users/` when only the other form is
+  registered, using `301` for GET and `307` for other methods (Gin-style
+  `RedirectTrailingSlash`). The redirect happens only when the requested
+  method matches the other form; paths ending in an empty segment such as
+  `//` or `/a//` are never treated as trailing-slash variants. Disable it with
+  `WithoutTrailingSlashRedirect()`.
 - Falls back to the GET handler for HEAD requests unless disabled.
-- Answers OPTIONS automatically with `204` and an `Allow` header unless an
-  explicit OPTIONS route exists or the feature is disabled.
+- Automatic OPTIONS (`204` plus `Allow`) is opt-in via `WithAutoOptions()`.
+  By default an OPTIONS request to a path that exists under another method
+  falls through to the 405 handler.
 - Wildcards are available with both `req.PathValue("id")` and
   `rx.ParamsFromContext(req.Context())`.
 - Params read from a request context are valid only until that request's
@@ -179,17 +191,27 @@ Router behavior:
   in context via `rx.PatternFromContext(req.Context())`, so metrics and
   logging middleware can read the route template directly.
 - Request URL paths are cleaned before route matching (`..`, `.`, `//` are
-  resolved while preserving trailing slashes). A non-canonical path receives a
-  `308` redirect to the cleaned path (query preserved) instead of being routed
-  directly, so reverse proxies and pre-routing ACLs that inspect the raw path
-  stay in sync with the route that would run. Paths containing ASCII control
-  characters or backslashes are rejected with `400`. Disable cleaning (the
-  safety check still applies) with `WithoutPathCleaning()`.
-- Middleware registered with `r.Use(...)` runs **post-routing**, so it can read
-  wildcards and `req.Pattern`, and it does **not** run for `404`, `405`,
-  automatic `OPTIONS`, or path-cleaning redirects. To run middleware for every
-  request (such as CORS, panic recovery, rate limiting, or full access logging),
-  wrap the router itself: `handler := globalMiddleware(r)`.
+  resolved while preserving a single trailing slash). A non-canonical path
+  receives a `308` redirect to the cleaned path (query preserved) instead of
+  being routed directly, so reverse proxies and pre-routing ACLs that inspect
+  the raw path stay in sync with the route that would run. Cleaning does not
+  consult the route tables: the `308` is sent even when the cleaned path is
+  unregistered, and the follow-up request then receives the normal 404/405
+  response. Paths containing ASCII control characters or backslashes are
+  rejected with `400`. Disable cleaning (the safety check still applies) with
+  `WithoutPathCleaning()`.
+- Canonicalization is an HTTP-layer concern, so clients that do not follow
+  redirects (`curl` without `-L`, `fetch` with `redirect: "manual"`) see the
+  `3xx` response itself instead of the routed handler. With only
+  `GET /users/:id` registered, `/users//1//` yields `308 /users/1/`, then
+  `301 /users/1`, then `200`; without that route, it yields `308 /users/1/`
+  followed by `404`.
+- Middleware registered with `r.Use(...)` runs **post-routing**: it can read
+  wildcards and `req.Pattern` for matched routes. It also runs for `404`, `405`,
+  and automatic `OPTIONS` responses, with empty `PathValue`/`Params`. It does
+  **not** run for path-cleaning redirects, trailing-slash redirects, or
+  unsafe-path rejections; wrap the router itself when those responses also need
+  CORS, recovery, rate limiting, or access logging.
 - Complete router registration and mounting sequentially in one goroutine
   before serving requests concurrently. `Handle`, `Use`, group registration,
   and `Mount` are not thread-safe. After setup, `ServeHTTP` reads the route
@@ -197,7 +219,45 @@ Router behavior:
   concurrent requests are safe. This contract applies to routers and groups;
   it does not change the `Tree` concurrency contract described below.
 - Options: `WithNotFound`, `WithMethodNotAllowed`, `WithTreeOptions`,
-  `WithoutAutoOptions`, `WithoutHeadFallback`, `WithoutPathCleaning`.
+  `WithAutoOptions`, `WithoutAutoOptions` (deprecated no-op), `WithoutAllowHeader`,
+  `WithoutTrailingSlashRedirect`, `WithoutHeadFallback`, `WithoutPathCleaning`.
+
+### URI Handling
+
+`rx.Tree` matches patterns exactly; canonicalization belongs to
+`Router.ServeHTTP`, which runs it before route lookup and before any `r.Use`
+middleware. With `GET /users/:id` registered:
+
+| Request URI | Response | Follow-up |
+| --- | --- | --- |
+| `/users/1` | `200` | — |
+| `/users/1/` | `301` → `/users/1` | `200` |
+| `POST /users/1/`* | `307` → `/users/1` | `200` |
+| `/users//1` | `308` → `/users/1` | `200` |
+| `/users//1/` | `308` → `/users/1/` | `301` → `/users/1` → `200` |
+| `/users/1//` | `308` → `/users/1/` | `301` → `/users/1` → `200` |
+| `/admins//2/` (no route) | `308` → `/admins/2/` | `404` |
+| `/users/1?page=2` | `200` | — |
+| `/users/1/?page=2` | `301` → `/users/1?page=2` | `200` |
+
+\* Requires `POST /users/:id` to be registered too. If only `GET /users/:id`
+exists, `POST /users/1/` receives a `404` without a trailing-slash redirect,
+because the redirect check uses only the requested method's tree and no method
+matches that exact path.
+
+The two steps are independent:
+
+- **Path cleaning (`308`)** resolves `.`, `..`, and `//` while preserving one
+  trailing slash. It does not consult the route tables, so the redirect is sent
+  even when the cleaned path is unregistered.
+- **Trailing-slash canonicalization (`301`/`307`)** adds or removes a single
+  trailing slash only when the requested method matches the other form. Empty
+  trailing segments (`//`, `/a//`) are never treated as variants.
+
+Set `WithoutPathCleaning()` to match raw paths literally, or
+`WithoutTrailingSlashRedirect()` to let the trailing-slash form fall through to
+404/405. Clients that do not follow redirects (`curl` without `-L`, `fetch` with
+`redirect: "manual"`) receive the `3xx` response itself.
 
 ### Router Registration and Request Order
 
@@ -226,7 +286,9 @@ in a list that is searched from first registration to last.
 For each request, the router processes the request in this order:
 
 1. Reject unsafe path characters; then, by default, clean a non-canonical path
-   and redirect before routing. These responses do not run `r.Use` middleware.
+   and redirect before routing. This check does not consult the route tables,
+   so an unclean path is redirected even when the cleaned path is
+   unregistered. These responses do not run `r.Use` middleware.
 2. Look up the request method's tree. For `HEAD`, try an explicit `HEAD` route
    first, then fall back to the `GET` tree unless `WithoutHeadFallback()` was
    set.
@@ -235,15 +297,27 @@ For each request, the router processes the request in this order:
    the rest of the path, matching backtracks to the next branch. Thus a static
    route can win regardless of whether it was registered before or after a
    matching wildcard route.
-4. On a match, the router sets `req.Pattern`, `Request.PathValue`, and the
+4. If the requested method has no match, try the same path with a single
+   trailing slash added or removed. When that form matches, redirect to it with
+   `301` for GET or `307` for other methods (unless
+   `WithoutTrailingSlashRedirect()`). The check uses only the requested
+   method's tree, so a path that exists solely under another method still
+   reaches the 405 handler. Paths ending in an empty segment (`//`, `/a//`) are
+   not considered variants, and a redirect is sent only when the alternative
+   form matches.
+5. On a match, the router sets `req.Pattern`, `Request.PathValue`, and the
    parameter context, then runs global middleware in registration order and
-   calls the matched handler. Global middleware is post-routing: it does not
-   run for 404, 405, automatic OPTIONS, or path-cleaning redirects.
-5. If the path exists only under other methods, the router returns 405 with a
-   sorted `Allow` header (or calls the configured 405 handler). An OPTIONS
-   request gets automatic 204 plus `Allow` when enabled, unless an explicit
-   OPTIONS route matched in step 2. Otherwise the router calls the configured
-   not-found handler or returns 404.
+   calls the matched handler.
+6. If no route matches the request method, the same global middleware chain
+   wraps the 404/405/automatic-OPTIONS terminal. `PathValue` and `Params` are
+   empty there, and middleware may short-circuit before the method trees are
+   scanned. If the path exists under other methods, the router returns 405 with
+   a sorted `Allow` header (unless `WithoutAllowHeader()`) or calls the
+   configured 405 handler. An OPTIONS request gets automatic 204 plus `Allow`
+   only when `WithAutoOptions()` is set, unless an explicit OPTIONS route
+   matched in step 2. Otherwise the router calls the configured not-found
+   handler or returns 404. Path-cleaning redirects, unsafe-path rejections, and
+   trailing-slash redirects from steps 1 and 4 still run before the chain.
 
 #### Groups: registration and middleware order
 
@@ -257,7 +331,11 @@ method trees. For example, `r.Group("/api").GET("/users/:id", h)` registers
    and copies the parent group's current middleware followed by the new
    middleware.
 2. `g.Use(mw...)` appends middleware for routes and sub-groups registered
-   afterward. It does not change handlers already registered through `g`.
+   afterward. It must be called before any route registration, sub-group
+   creation, or mount on `g`: those operations seal the group's middleware
+   snapshot, and a later `Use` panics with `*router.GroupStateError` instead of
+   silently applying to only some routes. `Use` with no non-nil middleware is a
+   no-op and does not panic.
 3. `g.Handle` joins the prefix to the route pattern, then wraps the handler with
    the group's middleware. Middleware executes in registration order, followed
    by the route handler. For nested groups, inherited middleware runs before
@@ -265,20 +343,26 @@ method trees. For example, `r.Group("/api").GET("/users/:id", h)` registers
 4. When the owning router receives a matching request, its `r.Use` chain runs
    first, followed by the route's group middleware from outer group to inner
    group, then the handler. Route priority is still determined by the radix
-   tree rules above, not by group creation or registration order.
+   tree rules above, not by group creation or registration order. Group
+   middleware is attached to concrete routes, so it runs only when a route
+   matches; unmatched 404/405/OPTIONS responses run `r.Use` only.
 
 For a mounted sub-router, the receiving router's global middleware runs first,
 then middleware on the destination group used for the mount, then the mounted
 router's global middleware, then middleware attached to the source route's
 groups, and finally the handler. Mounting propagates routes into the receiving
 router during setup; it does not add a separate runtime priority tier.
+Mounting the same sub-router at the same prefix twice panics with
+`*router.DuplicateMountError`; a silent no-op would drop the second group's
+middleware. Self-mount (`g.Mount` where `g` belongs to the same router) is a
+one-time snapshot: routes registered after it are not propagated.
 
 ### Grouping, Mounting, and Bulk Routes
 
 - **Prefix & middleware groups:** `r.Group("/api", mw...)`, `g.Group("/v1", mw...)`,
   `r.With(mw...)` / `g.With(mw...)` (middleware-only group with no path prefix),
-  and `g.Use(mw...)` (applies to routes registered afterward on `g`). Group
-  middleware runs post-routing after `Router.Use`.
+  and `g.Use(mw...)` (must precede routes, sub-groups, and mounts on `g`; a late
+  call panics). Group middleware runs post-routing after `Router.Use`.
 - **Live sub-router mount:** `r.Mount("/api", sub)` and `g.Mount(sub)` propagate
   existing and subsequently registered routes on `sub` (along with `sub.Use`
   middleware) into the parent router, keeping `req.PathValue` and `req.Pattern`
@@ -310,16 +394,24 @@ mainAPI.Group("/v1").AddGroup(admin)
   registration, so `req.PathValue("userID")` matches a pattern registered as
   `/users/:userID`; `Params.Get` first tries an exact match, then an ASCII
   case-insensitive one.
-- `WithIgnoreTrailingSlash` normalizes before matching, so `/users/` and
-  `/users` are the same route. It also changes catch-all edges such as
-  `/files/`, which becomes `/files`.
+- Trailing slashes are significant in `rx.Tree`: `/users/` and `/users` are
+  different patterns, `/files/*path` does not match `/files`, and a catch-all
+  captures trailing slashes verbatim (`/files/a/` gives `path="/a/"`). The
+  `router` package canonicalizes requests Gin-style by redirecting to the
+  registered form (301 for GET, 307 otherwise) when the requested method
+  matches only the other form; paths with empty trailing segments such as `//`
+  are never collapsed into `/`.
 - In `router.Router`, path cleaning is active by default. If the request path
   is not canonical (`.`, `..`, or `//`), the router answers with
   `308 Permanent Redirect` to the cleaned URL, preserving the query string;
-  `req.URL.Path` itself is not mutated. Paths containing ASCII control
-  characters (`0x00`-`0x1F`, `0x7F`) or backslashes are always rejected with
-  `400 Bad Request`. Pass `router.WithoutPathCleaning()` if you need raw
-  uncleaned path matching; routing then uses the raw path and never redirects.
+  `req.URL.Path` itself is not mutated. Cleaning happens before lookup and does
+  not depend on whether the cleaned path is registered, so an unregistered
+  path is still redirected once and then answered with 404/405. Paths
+  containing ASCII control characters (`0x00`-`0x1F`, `0x7F`) or backslashes
+  are always rejected with `400 Bad Request`. Pass
+  `router.WithoutPathCleaning()` if you need raw uncleaned path matching;
+  routing then uses the raw path, `//`/`.`/`..` are matched literally, and only
+  trailing-slash canonicalization (which never collapses `//`) can redirect.
 - A `Tree` must not be copied after first use (it contains a mutex).
 - `Tree` registration is normally done at startup. The internal `RWMutex`
   nevertheless makes concurrent `Lookup` and `Add`/`Set` calls safe.
@@ -358,7 +450,7 @@ params, `req.WithContext`, and path normalization.
 
 - `Remove`, `Clone`, `Len`.
 - Regex-constrained params.
-- Redirect helpers for trailing slashes and fixed paths.
+- Redirect helpers for fixed paths (case and extra-slash canonicalization).
 
 ## Development
 

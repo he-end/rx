@@ -41,12 +41,15 @@
 // 404, 405, and automatic OPTIONS responses. Automatic OPTIONS is disabled by
 // default; enable it with WithAutoOptions.
 //
-// By default, non-canonical request paths are answered with a 308 redirect to
-// the cleaned path instead of being routed directly, paths containing ASCII
-// control characters or backslashes are rejected with 400, and a path whose
-// only difference from a registered route is a single trailing slash is
-// redirected to the registered form (301 for GET, 307 otherwise). See
-// WithoutPathCleaning and WithoutTrailingSlashRedirect.
+// By default, request URL paths are cleaned before route matching. A
+// non-canonical path ("//admin", "/public/../admin") is answered with a 308
+// redirect to the cleaned path instead of being routed directly, regardless of
+// whether the cleaned path is registered; paths containing ASCII control
+// characters or backslashes are rejected with 400. After an exact lookup
+// fails, if the requested method has a route whose path differs only by a
+// single trailing slash, the request is redirected to that form: 301 for GET
+// and 307 for other methods, like Gin's RedirectTrailingSlash. Redirects do not
+// run middleware. See WithoutPathCleaning and WithoutTrailingSlashRedirect.
 package router
 
 import (
@@ -152,9 +155,11 @@ func WithoutHeadFallback() Option {
 }
 
 // WithoutPathCleaning disables automatic cleaning of request URL paths
-// (such as resolving ".", "..", and "//") before route matching. Paths
-// containing ASCII control characters or backslashes are still rejected with
-// 400 Bad Request.
+// (such as resolving ".", "..", and "//") before route matching. Routing then
+// uses the raw path: empty segments are matched literally, or rejected by the
+// tree and handled by a catch-all/404, and the trailing-slash redirect never
+// collapses "//". Paths containing ASCII control characters or backslashes are
+// still rejected with 400 Bad Request.
 func WithoutPathCleaning() Option {
 	return func(r *Router) { r.disablePathCleaning = true }
 }
@@ -185,8 +190,9 @@ func New(opts ...Option) *Router {
 // Use appends middleware to the global chain. Middleware runs after routing, so
 // it can read wildcards with Request.PathValue or rx.ParamsFromContext. It also
 // runs for 404, 405, and automatic OPTIONS responses; PathValue and Params are
-// empty for those unmatched responses. Path-cleaning redirects and unsafe-path
-// rejections happen before the chain and do not run middleware. Call Use
+// empty for those unmatched responses. Path-cleaning redirects,
+// trailing-slash redirects, and unsafe-path rejections happen before the chain
+// and do not run middleware. Call Use
 // sequentially during setup, before serving concurrent requests; registration
 // is not thread-safe.
 func (r *Router) Use(mw ...Middleware) {
@@ -481,11 +487,21 @@ func (r *Router) AddRoutes(routes ...Route) {
 // with the path the router actually matches. Paths containing ASCII control
 // characters or backslashes are rejected with 400 Bad Request.
 //
+// Cleaning is independent of route existence: an unclean path is redirected
+// even when the cleaned path is unregistered, and the follow-up request then
+// receives the normal 404 or 405 response. Because non-browser clients (curl
+// without -L, fetch with redirect "manual", and similar) do not follow
+// redirects, they observe the 308 response itself.
+//
 // When the request method has no route at the exact path but does have one with
 // a single trailing slash added or removed, ServeHTTP redirects to that form:
 // 301 for GET and 307 for other methods. This matches Gin's
 // RedirectTrailingSlash behavior and can be disabled with
-// WithoutTrailingSlashRedirect.
+// WithoutTrailingSlashRedirect. The check uses only the requested method's
+// tree, so a path registered solely under another method still reaches the 405
+// handler. Paths ending in an empty segment ("//", "/a//") are not treated as
+// trailing-slash variants. A redirect is sent only when the alternative form
+// matches; otherwise the request continues to the 404 or 405 response.
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if req.URL == nil {
 		http.NotFound(w, req)
