@@ -84,6 +84,13 @@ func validateGroupPrefix(prefix string) error {
 	if err := rx.New[http.Handler]().CanAdd(prefix); err != nil {
 		return fmt.Errorf("router: invalid group prefix %q: %w", prefix, err)
 	}
+	// A catch-all is only meaningful as the final segment of a complete route
+	// pattern. As a prefix it would swallow every joined suffix, so any route
+	// registered under it (other than the empty pattern) would be invalid;
+	// reject it here instead of panicking at the first registration.
+	if last := prefix[strings.LastIndexByte(prefix, '/')+1:]; strings.HasPrefix(last, "*") {
+		return fmt.Errorf("router: invalid group prefix %q: catch-all cannot be used as a group prefix", prefix)
+	}
 	return nil
 }
 
