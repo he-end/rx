@@ -345,13 +345,13 @@ func (r *Router) Handle(method, pattern string, h http.Handler) {
 	if h == nil {
 		panic(fmt.Sprintf("router: nil handler for %s %s", method, pattern))
 	}
-	if method == "" || strings.ContainsAny(method, " \t\r\n") {
-		panic(fmt.Sprintf("router: invalid HTTP method %q", method))
-	}
 	r.register(method, pattern, h)
 }
 
 func (r *Router) register(method, pattern string, h http.Handler) {
+	if !validHTTPMethod(method) {
+		panic(fmt.Sprintf("router: invalid HTTP method %q", method))
+	}
 	if len(r.mountTargets) > 0 {
 		// Validate against this router and every router it is (transitively)
 		// mounted onto before mutating anything. That way a conflict panics without
@@ -386,6 +386,27 @@ func (r *Router) register(method, pattern string, h http.Handler) {
 	for _, g := range r.mountTargets {
 		g.register(method, pattern, wrapped)
 	}
+}
+
+// validHTTPMethod reports whether method is a non-empty HTTP token as defined
+// by RFC 9110. Methods are case-sensitive, so valid custom methods retain the
+// exact spelling supplied during registration.
+func validHTTPMethod(method string) bool {
+	if method == "" {
+		return false
+	}
+	for i := 0; i < len(method); i++ {
+		c := method[i]
+		if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // canRegisterSingle checks whether a single (method, pattern) route can be
@@ -547,8 +568,9 @@ func (r *Router) OPTIONS(pattern string, h http.HandlerFunc) {
 	r.HandleFunc(http.MethodOptions, pattern, h)
 }
 
-// Group creates a route group sharing prefix and optional middleware.
-// Pass an empty prefix ("") for a middleware-only group.
+// Group creates a route group sharing prefix and optional middleware. Prefixes
+// must be empty or valid absolute path patterns; invalid prefixes panic at
+// creation time. Pass an empty prefix ("") for a middleware-only group.
 func (r *Router) Group(prefix string, mw ...Middleware) *Group {
 	return (&Group{router: r}).Group(prefix, mw...)
 }
