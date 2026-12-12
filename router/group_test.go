@@ -545,6 +545,93 @@ func TestMountRejectsConflictingOptions(t *testing.T) {
 	})
 }
 
+type valueHandler struct{ status int }
+
+func (h valueHandler) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(h.status)
+}
+
+type pointerHandler struct{ status int }
+
+func (h *pointerHandler) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(h.status)
+}
+
+type funcFieldHandler struct{ fn func(http.ResponseWriter) }
+
+func (h funcFieldHandler) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+	if h.fn != nil {
+		h.fn(w)
+		return
+	}
+	w.WriteHeader(http.StatusNotFound)
+}
+
+func TestMountOptionStructValueHandlers(t *testing.T) {
+	t.Run("identical struct values mount", func(t *testing.T) {
+		// Regression: reflect.Value.Pointer panics on struct values, so this
+		// mount used to crash with a reflect error instead of succeeding.
+		root := router.New(router.WithNotFound(valueHandler{http.StatusTeapot}))
+		sub := router.New(router.WithNotFound(valueHandler{http.StatusTeapot}))
+		sub.GET("/ping", writeString("pong"))
+
+		root.Mount("/api", sub)
+
+		if rec := do(root, http.MethodGet, "/api/ping"); rec.Code != 200 || rec.Body.String() != "pong" {
+			t.Fatalf("GET /api/ping = %d %q", rec.Code, rec.Body.String())
+		}
+		if rec := do(root, http.MethodGet, "/missing"); rec.Code != http.StatusTeapot {
+			t.Fatalf("GET /missing = %d, want parent's not-found handler (%d)", rec.Code, http.StatusTeapot)
+		}
+	})
+
+	t.Run("different struct values conflict", func(t *testing.T) {
+		root := router.New(router.WithNotFound(valueHandler{http.StatusTeapot}))
+		sub := router.New(router.WithNotFound(valueHandler{http.StatusInternalServerError}))
+		expectMountOptionError(t, []string{"WithNotFound"}, func() {
+			root.Mount("/api", sub)
+		})
+	})
+
+	t.Run("mixed handler types conflict", func(t *testing.T) {
+		root := router.New(router.WithNotFound(valueHandler{http.StatusTeapot}))
+		sub := router.New(router.WithNotFound(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusTeapot)
+		})))
+		expectMountOptionError(t, []string{"WithNotFound"}, func() {
+			root.Mount("/api", sub)
+		})
+	})
+
+	t.Run("same pointer instance mounts", func(t *testing.T) {
+		h := &pointerHandler{status: http.StatusTeapot}
+		root := router.New(router.WithNotFound(h))
+		sub := router.New(router.WithNotFound(h))
+		sub.GET("/ping", writeString("pong"))
+		root.Mount("/api", sub)
+		if rec := do(root, http.MethodGet, "/api/ping"); rec.Code != 200 {
+			t.Fatalf("GET /api/ping = %d, want 200", rec.Code)
+		}
+	})
+
+	t.Run("distinct pointer instances conflict", func(t *testing.T) {
+		root := router.New(router.WithNotFound(&pointerHandler{status: http.StatusTeapot}))
+		sub := router.New(router.WithNotFound(&pointerHandler{status: http.StatusTeapot}))
+		expectMountOptionError(t, []string{"WithNotFound"}, func() {
+			root.Mount("/api", sub)
+		})
+	})
+
+	t.Run("uncomparable struct handler conflicts without reflect panic", func(t *testing.T) {
+		h := funcFieldHandler{fn: func(w http.ResponseWriter) { w.WriteHeader(http.StatusTeapot) }}
+		root := router.New(router.WithNotFound(h))
+		sub := router.New(router.WithNotFound(h))
+		expectMountOptionError(t, []string{"WithNotFound"}, func() {
+			root.Mount("/api", sub)
+		})
+	})
+}
+
 func TestNewGroupAndAddGroup(t *testing.T) {
 	var order []string
 
