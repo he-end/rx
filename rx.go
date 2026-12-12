@@ -216,9 +216,5 @@ func (t *Tree[T]) lookup(path string, buf []Param) (Match[T], bool) {
 	if t.root == nil || path == "" || path[0] != '/' {
 		return Match[T]{}, false
 	}
-	mp := path
-	if t.config.caseInsensitive {
-		mp = asciiLower(mp)
-	}
-	return matchNode(t.root, path, mp, buf)
+	return matchNode(t.root, path, path, buf, t.config.caseInsensitive)
 }
