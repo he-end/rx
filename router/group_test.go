@@ -792,3 +792,89 @@ func TestDeepNestingNilFiltersAndShortCircuit(t *testing.T) {
 		t.Fatalf("AddGroup with nils = %d %q", rec.Code, rec.Body.String())
 	}
 }
+
+func TestLiveRegistrationTransitiveDiamondConflict(t *testing.T) {
+	root, mid1, mid2, sub := router.New(), router.New(), router.New(), router.New()
+	root.Mount("/x", mid1)
+	root.Mount("/x", mid2)
+	mid1.Mount("/a", sub)
+	mid2.Mount("/a", sub)
+
+	// Both mount paths deliver /x/a/users to root, so the live registration
+	// must panic during validation, before any router is mutated.
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic registering a live route into a converging diamond mount")
+			}
+		}()
+		sub.GET("/users", writeString("ok"))
+	}()
+
+	for name, tc := range map[string]struct {
+		r    *router.Router
+		path string
+	}{
+		"sub":  {sub, "/users"},
+		"mid1": {mid1, "/a/users"},
+		"mid2": {mid2, "/a/users"},
+		"root": {root, "/x/a/users"},
+	} {
+		if rec := do(tc.r, http.MethodGet, tc.path); rec.Code != http.StatusNotFound {
+			t.Fatalf("%s GET %s = %d, want 404 (route was registered partially before the panic)", name, tc.path, rec.Code)
+		}
+	}
+}
+
+func TestLiveRegistrationTransitiveDiamondDistinctPrefixes(t *testing.T) {
+	root, mid1, mid2, sub := router.New(), router.New(), router.New(), router.New()
+	root.Mount("/x", mid1)
+	root.Mount("/y", mid2)
+	mid1.Mount("/a", sub)
+	mid2.Mount("/a", sub)
+
+	// The paths converge on root but land on different patterns, so the
+	// live registration is legitimate and must succeed on every router.
+	sub.GET("/users", writeString("ok"))
+
+	for _, tc := range []struct {
+		r    *router.Router
+		path string
+	}{
+		{sub, "/users"},
+		{mid1, "/a/users"},
+		{mid2, "/a/users"},
+		{root, "/x/a/users"},
+		{root, "/y/a/users"},
+	} {
+		if rec := do(tc.r, http.MethodGet, tc.path); rec.Code != 200 || rec.Body.String() != "ok" {
+			t.Fatalf("GET %s = %d %q, want 200 ok", tc.path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestLiveRegistrationTransitiveDiamondWildcardConflict(t *testing.T) {
+	root, mid1, mid2, sub := router.New(), router.New(), router.New(), router.New()
+	root.Mount("/x", mid1)
+	root.Mount("/x", mid2)
+	mid1.Group("/:id").Mount(sub)
+	mid2.Group("/:name").Mount(sub)
+
+	// The paths deliver /x/:id/users and /x/:name/users to root: different
+	// strings, but conflicting param names at the same position.
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic on wildcard conflict at the shared mount ancestor")
+			}
+		}()
+		sub.GET("/users", writeString("ok"))
+	}()
+
+	if rec := do(sub, http.MethodGet, "/users"); rec.Code != http.StatusNotFound {
+		t.Fatalf("sub GET /users = %d, want 404 (route was registered partially before the panic)", rec.Code)
+	}
+	if rec := do(root, http.MethodGet, "/x/1/users"); rec.Code != http.StatusNotFound {
+		t.Fatalf("root GET /x/1/users = %d, want 404 (route was registered partially before the panic)", rec.Code)
+	}
+}
