@@ -296,6 +296,15 @@ func TestInvalidPatternPanics(t *testing.T) {
 		"/a/b:c",
 		"/a/b*c",
 		"/a/:id/*rest/x",
+		"/.",
+		"/..",
+		"/a/./b",
+		"/a/../b",
+		"/a/../",
+		"/a\\b",
+		"/a\x00b",
+		"/a\x1fb",
+		"/a\x7fb",
 		"/a?b",
 		"/a#b",
 		"/a/:bad name",
@@ -341,7 +350,7 @@ func TestValidPatterns(t *testing.T) {
 	valid := []string{
 		"/", "/a", "/a/", "/a/b", "/a/:id", "/a/:id/", "/a/:id/b",
 		"/a/*rest", "/:id", "/:id/", "/:user-id", "/:user.id", "/:user_id",
-		"/a/:id/*rest", "/*all", "/a/b-c/d_e",
+		"/a/:id/*rest", "/*all", "/a/b-c/d_e", "/.well-known", "/file.txt", "/v1.2",
 	}
 	for _, pattern := range valid {
 		tr := rx.New[int]()
@@ -1190,6 +1199,27 @@ func TestCanAddAndLookupInto(t *testing.T) {
 	m, ok = tr.LookupInto("/users/me", &buf)
 	if !ok || m.Value != "me" || m.Params.List() != nil {
 		t.Fatalf("LookupInto static = %+v, %v", m, ok)
+	}
+	// dst must not retain the params captured by the previous lookup.
+	if buf.Len() != 0 {
+		t.Fatalf("LookupInto static left stale dst params: %v", buf.List())
+	}
+
+	// A miss must also empty dst, and a nil dst must behave like Lookup
+	// (no panic) on hit, static, and miss paths alike.
+	if _, ok := tr.LookupInto("/users/42", &buf); !ok || buf.Len() != 1 {
+		t.Fatalf("LookupInto refill = %v, %v", ok, buf.List())
+	}
+	if _, ok := tr.LookupInto("/nope", &buf); ok || buf.Len() != 0 {
+		t.Fatalf("LookupInto miss = %v, %v, want false and empty dst", ok, buf.List())
+	}
+	for _, tc := range []struct {
+		path string
+		ok   bool
+	}{{"/users/42", true}, {"/users/me", true}, {"/nope", false}} {
+		if _, got := tr.LookupInto(tc.path, nil); got != tc.ok {
+			t.Fatalf("LookupInto(%q, nil) ok = %v, want %v", tc.path, got, tc.ok)
+		}
 	}
 
 	buf.Reset()

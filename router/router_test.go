@@ -453,9 +453,28 @@ func TestPanics(t *testing.T) {
 		expectPanic(t, func() { r.HandleFunc("GET", "/b", nil) })
 	})
 	t.Run("invalid method", func(t *testing.T) {
-		r := router.New()
-		expectPanic(t, func() { r.HandleFunc("", "/a", writeString("a")) })
-		expectPanic(t, func() { r.HandleFunc("GE T", "/a", writeString("a")) })
+		invalid := []string{"", "GE T", "GET,POST", "G:ET", "GET/POST", "GET\x00", "GET\x7f"}
+		for _, method := range invalid {
+			t.Run(fmt.Sprintf("%q", method), func(t *testing.T) {
+				r := router.New()
+				expectPanic(t, func() { r.HandleFunc(method, "/a", writeString("a")) })
+			})
+		}
+	})
+	t.Run("valid custom method tokens", func(t *testing.T) {
+		for i, method := range []string{"PURGE", "M-SEARCH", "F!OO", "m_get"} {
+			path := fmt.Sprintf("/custom/%d", i)
+			r := router.New()
+			r.Handle(method, path, writeString("ok"))
+			rec := do(r, method, path)
+			if rec.Code != http.StatusOK || rec.Body.String() != "ok" {
+				t.Fatalf("%s %s = %d %q", method, path, rec.Code, rec.Body.String())
+			}
+		}
+	})
+	t.Run("invalid method through group", func(t *testing.T) {
+		g := router.New().Group("/api")
+		expectPanic(t, func() { g.Handle("GET,POST", "/users", writeString("x")) })
 	})
 }
 

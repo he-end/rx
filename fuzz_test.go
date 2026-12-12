@@ -16,6 +16,10 @@ func FuzzTryAddAndLookup(f *testing.F) {
 	f.Add("/:a/:b", "/1/2")
 	f.Add("/a", "a")
 	f.Add("/a/*b", "/a")
+	f.Add("/a/../b", "/a/b")
+	f.Add("/a/./b", "/a/b")
+	f.Add("/a\\b", "/a/b")
+	f.Add("/a\x00b", "/a/b")
 	f.Add("", "")
 
 	f.Fuzz(func(t *testing.T, pattern, path string) {

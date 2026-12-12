@@ -76,6 +76,58 @@ func TestGroupPrefixAndNested(t *testing.T) {
 	}
 }
 
+func TestGroupPrefixValidation(t *testing.T) {
+	valid := []struct {
+		prefix  string
+		pattern string
+		path    string
+	}{
+		{"", "/health", "/health"},
+		{"/", "/health", "/health"},
+		{"/api", "users", "/api/users"},
+		{"/api/", "/users", "/api/users"},
+		{"/v1/:version", "/health", "/v1/1/health"},
+	}
+	for _, tc := range valid {
+		t.Run(fmt.Sprintf("%q", tc.prefix), func(t *testing.T) {
+			r := router.New()
+			g := r.Group(tc.prefix)
+			g.GET(tc.pattern, writeString("ok"))
+			if rec := do(r, http.MethodGet, tc.path); rec.Code != http.StatusOK || rec.Body.String() != "ok" {
+				t.Fatalf("GET %s = %d %q", tc.path, rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	invalid := []string{
+		"api",
+		"///",
+		"//api",
+		"/api//",
+		"/api//v1",
+		"/api/.",
+		"/api/..",
+		"/api/../admin",
+		"/api\\admin",
+		"/api\x00admin",
+		"/api\x1fadmin",
+		"/api\x7fadmin",
+		"/api?query",
+		"/api#fragment",
+	}
+	for _, prefix := range invalid {
+		t.Run(fmt.Sprintf("%q", prefix), func(t *testing.T) {
+			r := router.New()
+			expectPanic(t, func() { r.Group(prefix) })
+		})
+	}
+
+	t.Run("nested prefix is validated when subgroup is created", func(t *testing.T) {
+		g := router.New().Group("/api")
+		expectPanic(t, func() { g.Group("relative") })
+	})
+}
+
 func TestGroupEmptyPrefixEdgeCases(t *testing.T) {
 	r := router.New()
 	api := r.Group("/api")
