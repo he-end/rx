@@ -50,11 +50,22 @@
 // single trailing slash, the request is redirected to that form: 301 for GET
 // and 307 for other methods, like Gin's RedirectTrailingSlash. Redirects do not
 // run middleware. See WithoutPathCleaning and WithoutTrailingSlashRedirect.
+//
+// Matching uses the decoded request path (req.URL.Path), like Gin and
+// httprouter: an escaped slash (%2F) inside a segment therefore acts as a
+// path separator, so "/a/b%2fc" matches the same routes as "/a/b/c" and a
+// :param never captures a literal "/". This differs from net/http's
+// ServeMux, which matches per escaped segment. Reverse proxies in front of
+// this router should decode %2F consistently or reject it, so their access
+// rules see the same path the router routes on.
 package router
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"path"
 	"reflect"
@@ -671,6 +682,11 @@ func (r *Router) AddRoutes(routes ...Route) {
 // without -L, fetch with redirect "manual", and similar) do not follow
 // redirects, they observe the 308 response itself.
 //
+// Matching uses the decoded req.URL.Path: an escaped slash (%2F) inside a
+// segment acts as a path separator ("/a/b%2fc" routes like "/a/b/c"), unlike
+// net/http's ServeMux, which matches per escaped segment. See the package
+// documentation.
+//
 // When the request method has no route at the exact path but does have one with
 // a single trailing slash added or removed, ServeHTTP redirects to that form:
 // 301 for GET and 307 for other methods. This matches Gin's
@@ -781,12 +797,47 @@ func (r *Router) serve(w http.ResponseWriter, req *http.Request, m rx.Match[http
 // headResponseWriter discards body writes while preserving headers and status
 // for the HEAD fallback. Write reports the full length like net/http does for
 // HEAD, so handlers and middleware that check n or err behave normally.
+//
+// It also implements http.Flusher, io.ReaderFrom, http.Hijacker, and
+// http.Pusher by delegating to the underlying writer (or discarding, for
+// ReadFrom), so handlers and middleware that type-assert those optional
+// interfaces directly — not only via http.ResponseController — observe the
+// same behavior as with an explicit HEAD handler under net/http.
 type headResponseWriter struct {
 	http.ResponseWriter
 }
 
 func (w headResponseWriter) Write(p []byte) (int, error) {
 	return len(p), nil
+}
+
+// ReadFrom discards the copied bytes while reporting their full length, the
+// io.ReaderFrom fast path counterpart of Write.
+func (w headResponseWriter) ReadFrom(r io.Reader) (int64, error) {
+	return io.Copy(io.Discard, r)
+}
+
+// Flush delegates to the underlying writer when it can be flushed.
+func (w headResponseWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// Hijack delegates to the underlying writer when it can be hijacked.
+func (w headResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := w.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, http.ErrNotSupported
+}
+
+// Push delegates to the underlying writer when it can push resources.
+func (w headResponseWriter) Push(target string, opts *http.PushOptions) error {
+	if p, ok := w.ResponseWriter.(http.Pusher); ok {
+		return p.Push(target, opts)
+	}
+	return http.ErrNotSupported
 }
 
 // Unwrap exposes the original writer to http.ResponseController.
