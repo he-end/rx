@@ -181,7 +181,11 @@ Router behavior:
   method matches the other form; paths ending in an empty segment such as
   `//` or `/a//` are never treated as trailing-slash variants. Disable it with
   `WithoutTrailingSlashRedirect()`.
-- Falls back to the GET handler for HEAD requests unless disabled.
+- Falls back to the GET handler for HEAD requests unless disabled. The fallback
+  runs the GET handler through a body-discarding writer, so middleware and
+  custom writers upstream never see the body; headers and status still come
+  from the GET handler. Register an explicit `HEAD` route to control the body
+  written to a raw `httptest.ResponseRecorder`.
 - Automatic OPTIONS (`204` plus `Allow`) is opt-in via `WithAutoOptions()`.
   By default an OPTIONS request to a path that exists under another method
   falls through to the 405 handler.
@@ -300,7 +304,8 @@ For each request, the router processes the request in this order:
    unregistered. These responses do not run `r.Use` middleware.
 2. Look up the request method's tree. For `HEAD`, try an explicit `HEAD` route
    first, then fall back to the `GET` tree unless `WithoutHeadFallback()` was
-   set.
+   set. A fallback match wraps the writer so body writes are counted but
+   discarded, matching how `net/http` treats an explicit `HEAD` handler.
 3. Within a method tree, path matching prefers a matching static branch over
    `:param`, and `:param` over `*catchAll`. If a preferred branch cannot match
    the rest of the path, matching backtracks to the next branch. Thus a static
@@ -366,6 +371,15 @@ Mounting the same sub-router at the same prefix twice panics with
 middleware. Self-mount (`g.Mount` where `g` belongs to the same router) is a
 one-time snapshot: routes registered after it are not propagated.
 
+Mounted routes live in the receiving router's trees and are served with its
+options. A sub-router that explicitly sets an option the receiving router does
+not match panics with `*router.MountOptionError` instead of silently losing that
+configuration. The checked options are `WithAutoOptions`, `WithoutAllowHeader`,
+`WithoutHeadFallback`, `WithoutPathCleaning`,
+`WithoutTrailingSlashRedirect`, `WithTreeOptions`, `WithNotFound`, and
+`WithMethodNotAllowed`. Options left at their defaults on the sub-router adopt
+the receiving router's behavior.
+
 ### Grouping, Mounting, and Bulk Routes
 
 - **Prefix & middleware groups:** `r.Group("/api", mw...)`, `g.Group("/v1", mw...)`,
@@ -375,7 +389,9 @@ one-time snapshot: routes registered after it are not propagated.
 - **Live sub-router mount:** `r.Mount("/api", sub)` and `g.Mount(sub)` propagate
   existing and subsequently registered routes on `sub` (along with `sub.Use`
   middleware) into the parent router, keeping `req.PathValue` and `req.Pattern`
-  available in parent middleware. Mount and any later setup registration must
+  available in parent middleware. The parent's options decide request behavior;
+  a sub-router that explicitly configures a conflicting option panics with
+  `*router.MountOptionError`. Mount and any later setup registration must
   finish before concurrent serving begins.
 - **Standalone groups:** `router.NewGroup("/users", mw...)` creates a
   standalone `*Group` that can be attached live to a `*Router` or another
