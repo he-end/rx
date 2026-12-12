@@ -287,16 +287,84 @@ func TestCustomMethod(t *testing.T) {
 }
 
 func TestRouterTreeOptions(t *testing.T) {
-	r := router.New(router.WithTreeOptions(
-		rx.WithCaseInsensitive(),
-		rx.WithIgnoreTrailingSlash(),
-	))
+	r := router.New(router.WithTreeOptions(rx.WithCaseInsensitive()))
 	r.GET("/Users/:id", writeString("ok"))
 
-	for _, path := range []string{"/users/1", "/USERS/1/", "/Users/1"} {
+	for _, path := range []string{"/users/1", "/USERS/1", "/Users/1"} {
 		if rec := do(r, "GET", path); rec.Code != 200 {
 			t.Fatalf("GET %s = %d", path, rec.Code)
 		}
+	}
+}
+
+func TestTrailingSlashRedirect(t *testing.T) {
+	r := router.New()
+	r.GET("/users", writeString("list"))
+	r.POST("/users", writeString("create"))
+	r.GET("/users/:id", func(w http.ResponseWriter, req *http.Request) {
+		fmt.Fprintf(w, "user:%s", req.PathValue("id"))
+	})
+	r.GET("/files/*path", func(w http.ResponseWriter, req *http.Request) {
+		io.WriteString(w, "file:"+req.PathValue("path"))
+	})
+
+	cases := []struct {
+		method   string
+		path     string
+		code     int
+		location string
+	}{
+		{"GET", "/users/", 301, "/users"},
+		{"GET", "/users/?page=2", 301, "/users?page=2"},
+		{"POST", "/users/", 307, "/users"},
+		{"HEAD", "/users/", 307, "/users"},
+		{"GET", "/users/42/", 301, "/users/42"},
+		{"GET", "/files", 301, "/files/"},
+	}
+	for _, tc := range cases {
+		rec := do(r, tc.method, tc.path)
+		if rec.Code != tc.code {
+			t.Fatalf("%s %q = %d, want %d", tc.method, tc.path, rec.Code, tc.code)
+		}
+		if got := rec.Header().Get("Location"); got != tc.location {
+			t.Fatalf("%s %q Location = %q, want %q", tc.method, tc.path, got, tc.location)
+		}
+	}
+
+	// Only the requested method is considered, matching Gin: a path that exists
+	// solely under another method still falls through to the 404/405 path.
+	if rec := do(r, "GET", "/nope/"); rec.Code != 404 {
+		t.Fatalf("GET /nope/ = %d, want 404", rec.Code)
+	}
+
+	// Empty trailing segments are distinct resources, not trailing-slash forms.
+	noClean := router.New(router.WithoutPathCleaning())
+	noClean.GET("/", writeString("root"))
+	noClean.GET("/users", writeString("list"))
+	for _, path := range []string{"//", "///", "/users//"} {
+		if rec := do(noClean, "GET", path); rec.Code != 404 {
+			t.Fatalf("GET %q = %d, want 404", path, rec.Code)
+		}
+	}
+
+	// WithoutTrailingSlashRedirect disables the behavior entirely.
+	disabled := router.New(router.WithoutTrailingSlashRedirect())
+	disabled.GET("/users", writeString("list"))
+	if rec := do(disabled, "GET", "/users/"); rec.Code != 404 {
+		t.Fatalf("GET /users/ with redirect disabled = %d, want 404", rec.Code)
+	}
+}
+
+func TestTrailingSlashRedirectCaseInsensitive(t *testing.T) {
+	r := router.New(router.WithTreeOptions(rx.WithCaseInsensitive()))
+	r.GET("/Users/:id", writeString("ok"))
+
+	rec := do(r, "GET", "/USERS/42/")
+	if rec.Code != 301 {
+		t.Fatalf("GET /USERS/42/ = %d, want 301", rec.Code)
+	}
+	if got := rec.Header().Get("Location"); got != "/USERS/42" {
+		t.Fatalf("Location = %q, want /USERS/42", got)
 	}
 }
 

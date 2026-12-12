@@ -467,25 +467,31 @@ func TestCaseInsensitivePerRouteWildcardNames(t *testing.T) {
 	}
 }
 
-func TestIgnoreTrailingSlash(t *testing.T) {
-	tr := rx.New[string](rx.WithIgnoreTrailingSlash())
+func TestTrailingSlashIsSignificant(t *testing.T) {
+	tr := rx.New[string]()
+	mustAdd(t, tr, "/users", "no-slash")
+	mustAdd(t, tr, "/users/", "slash")
 
-	if err := tr.TryAdd("/users/", "value"); err != nil {
-		t.Fatalf("TryAdd: %v", err)
+	if m, ok := tr.Lookup("/users"); !ok || m.Value != "no-slash" {
+		t.Fatalf("Lookup(/users) = %q, %v", m.Value, ok)
 	}
-	for _, path := range []string{"/users", "/users/"} {
-		if m, ok := tr.Lookup(path); !ok || m.Value != "value" {
-			t.Fatalf("Lookup(%q) = %q, %v", path, m.Value, ok)
-		}
-	}
-	if err := tr.TryAdd("/users", "again"); err == nil {
-		t.Fatal("expected duplicate after normalization")
+	if m, ok := tr.Lookup("/users/"); !ok || m.Value != "slash" {
+		t.Fatalf("Lookup(/users/) = %q, %v", m.Value, ok)
 	}
 
-	root := rx.New[string](rx.WithIgnoreTrailingSlash())
+	// A tree with only "/users" must not match "/users/" and vice versa.
+	strict := rx.New[string]()
+	mustAdd(t, strict, "/users", "only")
+	if _, ok := strict.Lookup("/users/"); ok {
+		t.Fatal("Lookup(/users/) must not match /users")
+	}
+
+	root := rx.New[string]()
 	mustAdd(t, root, "/", "root")
-	if m, ok := root.Lookup("/"); !ok || m.Value != "root" {
-		t.Fatalf("Lookup(/) = %q, %v", m.Value, ok)
+	for _, path := range []string{"//", "///"} {
+		if m, ok := root.Lookup(path); ok {
+			t.Fatalf("Lookup(%q) = %q, true; want no match", path, m.Value)
+		}
 	}
 }
 
@@ -954,13 +960,13 @@ func TestWildcardEdgeCasesAndLiterals(t *testing.T) {
 	}
 }
 
-func TestCombinedOptionsCaseAndTrailingSlash(t *testing.T) {
-	tr := rx.New[string](rx.WithCaseInsensitive(), rx.WithIgnoreTrailingSlash(), nil)
-	mustAdd(t, tr, "/Users/:ID/", "detail")
+func TestCaseInsensitiveAndCatchAll(t *testing.T) {
+	tr := rx.New[string](rx.WithCaseInsensitive(), nil)
+	mustAdd(t, tr, "/Users/:ID", "detail")
 	mustAdd(t, tr, "/Kafé/:Nama", "cafe")
 	mustAdd(t, tr, "/Files/*Path", "files")
 
-	for _, p := range []string{"/users/AbC", "/USERS/AbC/"} {
+	for _, p := range []string{"/users/AbC", "/USERS/AbC"} {
 		m, ok := tr.Lookup(p)
 		if !ok || m.Value != "detail" {
 			t.Fatalf("Lookup(%q) = %+v, %v", p, m, ok)
@@ -968,9 +974,13 @@ func TestCombinedOptionsCaseAndTrailingSlash(t *testing.T) {
 		if m.Params.Get("ID") != "AbC" || m.Params.Get("id") != "AbC" {
 			t.Fatalf("Lookup(%q) param casing lost: %q", p, m.Params.Get("ID"))
 		}
-		if m.Pattern != "/Users/:ID/" {
+		if m.Pattern != "/Users/:ID" {
 			t.Fatalf("Lookup(%q) pattern = %q", p, m.Pattern)
 		}
+	}
+	// Trailing slashes are significant and never normalized by the tree.
+	if _, ok := tr.Lookup("/users/AbC/"); ok {
+		t.Fatal("Lookup(/users/AbC/) must not match /Users/:ID")
 	}
 
 	// Non-ASCII UTF-8 segments must not be corrupted by ASCII case-folding.
@@ -981,13 +991,15 @@ func TestCombinedOptionsCaseAndTrailingSlash(t *testing.T) {
 		t.Fatal("case-insensitivity must be ASCII-only, not fold É->é")
 	}
 
-	// WithIgnoreTrailingSlash trims trailing slash before matching catch-all,
-	// so "/files/" normalizes to "/files" (no match) while "/files/a/b/" becomes "/files/a/b".
-	if _, ok := tr.Lookup("/files/"); ok {
-		t.Fatal("Lookup(/files/) must not match /Files/*Path when trailing slash is ignored")
+	// Catch-all values keep trailing slashes verbatim.
+	if m, ok := tr.Lookup("/files/"); !ok || m.Value != "files" || m.Params.Get("path") != "/" {
+		t.Fatalf("Lookup(/files/) = %+v, %v; want catch-all with param %q", m, ok, "/")
 	}
-	if m, ok := tr.Lookup("/FILES/a/b/"); !ok || m.Params.Get("path") != "/a/b" {
+	if m, ok := tr.Lookup("/FILES/a/b/"); !ok || m.Params.Get("path") != "/a/b/" {
 		t.Fatalf("Lookup(/FILES/a/b/) = %+v, %v", m, ok)
+	}
+	if _, ok := tr.Lookup("/files"); ok {
+		t.Fatal("Lookup(/files) must not match /Files/*Path")
 	}
 	if _, ok := tr.Lookup("//"); ok {
 		t.Fatal("Lookup(//) must not match")

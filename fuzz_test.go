@@ -60,22 +60,20 @@ func FuzzStaticEquivalence(f *testing.F) {
 	})
 }
 
-// FuzzOptionsAndSet fuzzes Tree with both options enabled, TrySet replacements,
-// wildcard routes, and Walk to ensure no panics or inconsistent matches occur.
+// FuzzOptionsAndSet fuzzes Tree with case-insensitive matching, TrySet
+// replacements, wildcard routes, and Walk to ensure no panics or inconsistent
+// matches occur.
 func FuzzOptionsAndSet(f *testing.F) {
-	f.Add("/Users/:id", "/users/42", true, true)
-	f.Add("/files/*path", "/FILES/a/b/", false, true)
-	f.Add("/a/:x/:y", "/a/1/2", true, false)
-	f.Add("/", "/", true, true)
-	f.Add("/*all", "//", false, false)
+	f.Add("/Users/:id", "/users/42", true)
+	f.Add("/files/*path", "/FILES/a/b/", false)
+	f.Add("/a/:x/:y", "/a/1/2", true)
+	f.Add("/", "/", true)
+	f.Add("/*all", "//", false)
 
-	f.Fuzz(func(t *testing.T, pattern, lookup string, ci, its bool) {
+	f.Fuzz(func(t *testing.T, pattern, lookup string, ci bool) {
 		var opts []rx.Option
 		if ci {
 			opts = append(opts, rx.WithCaseInsensitive())
-		}
-		if its {
-			opts = append(opts, rx.WithIgnoreTrailingSlash())
 		}
 		tr := rx.New[int](opts...)
 		if err := tr.TryAdd(pattern, 1); err == nil {
