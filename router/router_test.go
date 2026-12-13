@@ -14,8 +14,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/hend/rx"
-	"github.com/hend/rx/router"
+	"github.com/he-end/rx"
+	"github.com/he-end/rx/router"
 )
 
 func do(r http.Handler, method, path string) *httptest.ResponseRecorder {

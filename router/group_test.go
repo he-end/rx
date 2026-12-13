@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hend/rx"
-	"github.com/hend/rx/router"
+	"github.com/he-end/rx"
+	"github.com/he-end/rx/router"
 )
 
 func recordMW(name string, log *[]string) router.Middleware {

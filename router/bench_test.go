@@ -5,7 +5,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/hend/rx/router"
+	"github.com/he-end/rx/router"
 )
 
 func BenchmarkRouterStatic(b *testing.B) {

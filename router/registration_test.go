@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/hend/rx/router"
+	"github.com/he-end/rx/router"
 )
 
 // TestConcurrentServeAfterRegistration is the -race regression test for the

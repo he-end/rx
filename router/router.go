@@ -77,7 +77,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/hend/rx"
+	"github.com/he-end/rx"
 )
 
 // Middleware wraps an http.Handler.

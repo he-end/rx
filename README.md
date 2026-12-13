@@ -23,7 +23,7 @@ No third-party dependencies.
 ## Install
 
 ```sh
-go get github.com/hend/rx
+go get github.com/he-end/rx
 ```
 
 ## Quick start
@@ -34,7 +34,7 @@ package main
 import (
 	"fmt"
 
-	"github.com/hend/rx"
+	"github.com/he-end/rx"
 )
 
 func main() {
@@ -162,7 +162,7 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/hend/rx/router"
+	"github.com/he-end/rx/router"
 )
 
 func main() {

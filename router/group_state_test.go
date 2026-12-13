@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hend/rx/router"
+	"github.com/he-end/rx/router"
 )
 
 func expectGroupStateError(t *testing.T, wantReason string, fn func()) {

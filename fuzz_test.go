@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hend/rx"
+	"github.com/he-end/rx"
 )
 
 // FuzzTryAddAndLookup checks that no input can panic TryAdd or Lookup.

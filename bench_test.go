@@ -4,7 +4,7 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/hend/rx"
+	"github.com/he-end/rx"
 )
 
 func benchTree(b *testing.B, patterns []string) *rx.Tree[string] {
