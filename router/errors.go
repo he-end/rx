@@ -55,3 +55,23 @@ func (e *MountOptionError) Error() string {
 		e.Prefix, strings.Join(e.Options, ", "),
 	)
 }
+
+// ServingStateError reports a registration call (Handle, Use, Group, or Mount)
+// made after the router — or a router it is mounted onto — has entered
+// ServeHTTP. Registration is a setup-phase operation that mutates route
+// tables and middleware chains which ServeHTTP reads without locking, so
+// registering after serving started would race those reads; instead of
+// crashing with a fatal concurrent map access mid-request, the offending
+// registration call panics with this error before mutating anything. Finish
+// all registration before serving the first request. The panic is an ordinary
+// recoverable panic at the registration call site.
+type ServingStateError struct {
+	Op string
+}
+
+func (e *ServingStateError) Error() string {
+	return fmt.Sprintf(
+		"router: cannot %s after ServeHTTP has started; finish all registration before serving",
+		e.Op,
+	)
+}

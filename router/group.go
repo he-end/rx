@@ -52,6 +52,7 @@ func (g *Group) Group(prefix string, mw ...Middleware) *Group {
 	if g == nil || g.router == nil {
 		panic("router: nil group router")
 	}
+	g.router.assertRegistrationOpen("Group")
 	nextPrefix := g.prefix
 	if prefix != "" {
 		if err := validateGroupPrefix(prefix); err != nil {
@@ -119,6 +120,7 @@ func (g *Group) Use(mw ...Middleware) {
 	if len(effective) == 0 {
 		return
 	}
+	g.router.assertRegistrationOpen("Use")
 	if g.sealedBy != "" {
 		panic(&GroupStateError{Op: "Use", Prefix: g.prefix, Reason: g.sealedBy})
 	}
@@ -255,6 +257,11 @@ func (g *Group) Mount(sub *Router) {
 	if sub == nil {
 		return
 	}
+	// Fail before attachMountTarget wires sub to g: mounting onto (or an
+	// already-serving) router after ServeHTTP has started would mutate
+	// mount graphs that live propagation reads during registration.
+	g.router.assertRegistrationOpen("Mount")
+	sub.assertRegistrationOpen("Mount")
 
 	selfMount := g.router == sub
 	if !selfMount && wouldCycle(g.router, sub) {

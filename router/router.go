@@ -25,7 +25,10 @@
 //	http.ListenAndServe(":8080", r) // requests may then be served concurrently
 //
 // Do not call Handle, Use, Group registration methods, or Mount while requests
-// are being served.
+// are being served. The first ServeHTTP call closes registration: any later
+// registration call — on the router or on a sub-router mounted onto it —
+// panics with *ServingStateError before mutating anything, instead of racing
+// the reads ServeHTTP performs on the route tables.
 //
 // A Group shares a path prefix and can add middleware to its routes:
 //
@@ -72,6 +75,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/hend/rx"
 )
@@ -85,6 +89,7 @@ type routeKey struct{}
 // per method and pattern. Route and middleware registration and mounting are
 // not thread-safe; complete them sequentially in one goroutine before serving
 // concurrent requests. Serving after setup is safe for concurrent requests.
+// The first ServeHTTP call closes registration (see ServingStateError).
 // The zero value is ready to use with default behavior; prefer New when
 // configuring options.
 type Router struct {
@@ -92,6 +97,12 @@ type Router struct {
 	treeOpts     []rx.Option
 	treeOptsSet  bool
 	mountTargets []*Group
+
+	// serving is set once ServeHTTP has been entered. Registration entry
+	// points check it (and the flags of every router this one is mounted
+	// onto) and panic with *ServingStateError instead of racing the reads
+	// ServeHTTP performs on the route tables and middleware chain.
+	serving atomic.Bool
 
 	chain http.Handler
 	mw    []Middleware
@@ -248,6 +259,7 @@ func New(opts ...Option) *Router {
 // sequentially during setup, before serving concurrent requests; registration
 // is not thread-safe.
 func (r *Router) Use(mw ...Middleware) {
+	r.assertRegistrationOpen("Use")
 	for _, f := range mw {
 		if f != nil {
 			r.mw = append(r.mw, f)
@@ -365,10 +377,40 @@ func sameTreeOptions(a, b []rx.Option) bool {
 	return true
 }
 
+// assertRegistrationOpen panics with *ServingStateError if r or any router r
+// is mounted onto has already entered ServeHTTP. Registration mutates route
+// tables and middleware chains that ServeHTTP reads without locking, so
+// registering after serving started would race those reads; checking at the
+// start of every registration entry point turns that misuse into a clear,
+// recoverable panic at the offending call, before anything is mutated. The
+// walk follows mount ancestors because a mounted sub-router's own flag is
+// never set when its parent serves flattened routes.
+func (r *Router) assertRegistrationOpen(op string) {
+	if !r.serving.Load() && len(r.mountTargets) == 0 {
+		return
+	}
+	visited := make(map[*Router]bool)
+	queue := []*Router{r}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		if cur.serving.Load() {
+			panic(&ServingStateError{Op: op})
+		}
+		for _, t := range cur.mountTargets {
+			queue = append(queue, t.router)
+		}
+	}
+}
+
 // Handle registers h for method and pattern. It panics when the method is
-// invalid, h is nil, or the pattern cannot be registered. Register routes
-// sequentially in one goroutine before serving concurrent requests; registration
-// is not thread-safe.
+// invalid, h is nil, the pattern cannot be registered, or serving has already
+// started (*ServingStateError). Register routes sequentially in one goroutine
+// before serving concurrent requests; registration is not thread-safe.
 func (r *Router) Handle(method, pattern string, h http.Handler) {
 	if h == nil {
 		panic(fmt.Sprintf("router: nil handler for %s %s", method, pattern))
@@ -377,6 +419,7 @@ func (r *Router) Handle(method, pattern string, h http.Handler) {
 }
 
 func (r *Router) register(method, pattern string, h http.Handler) {
+	r.assertRegistrationOpen("Handle")
 	if !validHTTPMethod(method) {
 		panic(fmt.Sprintf("router: invalid HTTP method %q", method))
 	}
@@ -667,7 +710,9 @@ func (r *Router) AddRoutes(routes ...Route) {
 // ServeHTTP implements http.Handler. Route, middleware, and mount registration
 // must be completed sequentially in one goroutine before concurrent requests
 // are served. ServeHTTP only reads router state, so concurrent serving after
-// setup is safe.
+// setup is safe. The first ServeHTTP call closes registration: later Handle,
+// Use, Group, and Mount calls panic with *ServingStateError instead of racing
+// the reads performed here.
 //
 // When path cleaning is enabled (the default), a request whose URL path is not
 // canonical (for example "/public/../admin" or "//admin") is answered with a
@@ -697,6 +742,9 @@ func (r *Router) AddRoutes(routes ...Route) {
 // trailing-slash variants. A redirect is sent only when the alternative form
 // matches; otherwise the request continues to the 404 or 405 response.
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if !r.serving.Load() {
+		r.serving.Store(true)
+	}
 	if req.URL == nil {
 		http.NotFound(w, req)
 		return
