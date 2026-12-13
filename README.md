@@ -12,8 +12,10 @@ No third-party dependencies.
 - Static > `:param` > `*catchAll` priority with full backtracking.
 - Zero allocations for static lookups.
 - Generic `Tree[T]` plus `rx.Map` (`Tree[any]`) for map-style route tables.
-- `Tree` supports concurrent reads and serialized registration. The `router`
-  package requires sequential setup before concurrent serving.
+- `Tree` is safe for concurrent use. `Lookup` can run in parallel with
+  `Add` and `Set`.
+- `router` setup works differently. Register every route and middleware in one
+  goroutine, then serve. The first `ServeHTTP` call closes registration.
 - Optional ASCII case-insensitive matching. Trailing slashes are significant;
   the `router` package redirects between the two forms like Gin.
 - Ready-to-use `net/http` router with params in context and `Request.PathValue`.
@@ -83,7 +85,9 @@ Rules:
 - `*catchAll` must be the last segment. Its value includes the leading `/`.
 - Wildcard names may contain letters, digits, `_`, `-`, and `.`.
 - Patterns must start with `/`, must not contain a query or fragment, and must
-  not contain empty segments (`//`).
+  not contain empty segments (`//`), ASCII control characters, or backslashes.
+  Exact `.` and `..` segments are rejected; names such as `.well-known` and
+  `file.txt` remain valid.
 - Trailing slashes are significant in `Tree`: `/users` and `/users/` are
   separate patterns, and `/users/*rest` does not match `/users`. The `router`
   package adds Gin-style redirects between the two forms.
@@ -109,6 +113,14 @@ tree.Walk(func(pattern string, v any) bool {
 
 m, ok := tree.Lookup("/users/42")
 // m.Value, m.Params, m.Pattern
+
+var buf rx.Params
+m, ok = tree.LookupInto("/users/42", &buf)
+// LookupInto reuses buf's backing slice. After a miss or a static match, buf
+// is empty. A nil dst behaves like Lookup.
+
+_ = tree.CanAdd("/users/:id/posts")
+// CanAdd reports whether a pattern can be added, without changing the tree.
 ```
 
 `Params` is a small ordered slice, not a map:
@@ -123,6 +135,8 @@ for key, value := range m.Params.All() {
 	_, _ = key, value // iterate without exposing the backing slice
 }
 m.Params.Map()              // map[string]string, nil when empty
+m.Params.Clone()            // copy that stays valid after ServeHTTP returns
+m.Params.Len()              // number of captured wildcards
 ```
 
 Prefer `Range` or `All` when iterating: unlike `List`, they never hand out the
@@ -184,7 +198,10 @@ Router behavior:
 - Falls back to the GET handler for HEAD requests unless disabled. The fallback
   runs the GET handler through a body-discarding writer, so middleware and
   custom writers upstream never see the body; headers and status still come
-  from the GET handler. Register an explicit `HEAD` route to control the body
+  from the GET handler. The writer delegates `http.Flusher`, `io.ReaderFrom`,
+  `http.Hijacker`, and `http.Pusher` to the underlying writer, so handlers
+  that type-assert those interfaces directly behave as they do for an explicit
+  `HEAD` handler. Register an explicit `HEAD` route to control the body
   written to a raw `httptest.ResponseRecorder`.
 - Automatic OPTIONS (`204` plus `Allow`) is opt-in via `WithAutoOptions()`.
   By default an OPTIONS request to a path that exists under another method
@@ -230,7 +247,13 @@ Router behavior:
   and `Mount` are not thread-safe. After setup, `ServeHTTP` reads the route
   tables and eagerly built middleware chains without router-level locks, so
   concurrent requests are safe. This contract applies to routers and groups;
-  it does not change the `Tree` concurrency contract described below.
+  it does not change the `Tree` concurrency contract described below. The
+  first `ServeHTTP` call closes registration. Any later registration call, on
+  the router itself or on a sub-router mounted onto it, panics with
+  `*router.ServingStateError` before mutating anything, instead of racing the
+  serving reads. Starting an external server alone does not close
+  registration. Registration closes when the first request reaches
+  `ServeHTTP`.
 - Options: `WithNotFound`, `WithMethodNotAllowed`, `WithTreeOptions`,
   `WithAutoOptions`, `WithoutAutoOptions` (deprecated no-op), `WithoutAllowHeader`,
   `WithoutTrailingSlashRedirect`, `WithoutHeadFallback`, `WithoutPathCleaning`.
@@ -243,14 +266,14 @@ middleware. With `GET /users/:id` registered:
 
 | Request URI | Response | Follow-up |
 | --- | --- | --- |
-| `/users/1` | `200` | — |
+| `/users/1` | `200` | none |
 | `/users/1/` | `301` → `/users/1` | `200` |
 | `POST /users/1/`* | `307` → `/users/1` | `200` |
 | `/users//1` | `308` → `/users/1` | `200` |
 | `/users//1/` | `308` → `/users/1/` | `301` → `/users/1` → `200` |
 | `/users/1//` | `308` → `/users/1/` | `301` → `/users/1` → `200` |
 | `/admins//2/` (no route) | `308` → `/admins/2/` | `404` |
-| `/users/1?page=2` | `200` | — |
+| `/users/1?page=2` | `200` | none |
 | `/users/1/?page=2` | `301` → `/users/1?page=2` | `200` |
 
 \* Requires `POST /users/:id` to be registered too. If only `GET /users/:id`
@@ -267,7 +290,7 @@ The two steps are independent:
   trailing slash only when the requested method matches the other form. Empty
   trailing segments (`//`, `/a//`) are never treated as variants.
 
-Set `WithoutPathCleaning()` to match raw paths literally, or
+Set `WithoutPathCleaning()` to match the decoded path without cleaning, or
 `WithoutTrailingSlashRedirect()` to let the trailing-slash form fall through to
 404/405. Clients that do not follow redirects (`curl` without `-L`, `fetch` with
 `redirect: "manual"`) receive the `3xx` response itself.
@@ -340,6 +363,18 @@ routes are joined with the group's prefix and inserted into the owning router's
 method trees. For example, `r.Group("/api").GET("/users/:id", h)` registers
 `GET /api/users/:id` in the same tree that `r.GET` uses.
 
+Group prefixes must be empty or absolute paths beginning with `/`. A single
+trailing slash is allowed; empty interior segments, query/fragment text,
+backslashes, control characters, and exact `.`/`..` segments are rejected when
+the group is created. A prefix that ends in a catch-all segment, such as
+`/api/*rest`, is also rejected at creation. A catch-all consumes the rest of
+the route, so no joined route could follow it. Register a catch-all route on
+the parent router or group instead. A non-empty route pattern inside a
+prefixed group may be relative (for example `r.Group("/api").GET("users", h)`);
+the joined route is
+validated before registration. HTTP methods must be non-empty HTTP token
+characters (RFC 9110); custom methods such as `PURGE` are supported.
+
 1. `r.Group(prefix, mw...)` creates a group with the joined prefix and a copy of
    the middleware passed to it. `g.Group(prefix, mw...)` joins another prefix
    and copies the parent group's current middleware followed by the new
@@ -392,7 +427,11 @@ the receiving router's behavior.
   available in parent middleware. The parent's options decide request behavior;
   a sub-router that explicitly configures a conflicting option panics with
   `*router.MountOptionError`. Mount and any later setup registration must
-  finish before concurrent serving begins.
+  finish before the first request reaches `ServeHTTP`. After that, registration
+  calls panic with `*router.ServingStateError` (see above). Mount paths may converge on a
+  shared ancestor (a diamond) as long as the resulting patterns there do not
+  conflict; a conflicting live registration panics before any router in the
+  graph is mutated.
 - **Standalone groups:** `router.NewGroup("/users", mw...)` creates a
   standalone `*Group` that can be attached live to a `*Router` or another
   `*Group` via `AddGroup(groups...)`.
@@ -437,39 +476,53 @@ mainAPI.Group("/v1").AddGroup(admin)
   `router.WithoutPathCleaning()` if you need raw uncleaned path matching;
   routing then uses the raw path, `//`/`.`/`..` are matched literally, and only
   trailing-slash canonicalization (which never collapses `//`) can redirect.
+- Routing matches on the decoded `req.URL.Path` (like Gin/httprouter), so an
+  escaped slash (`%2F`) inside a segment acts as a path separator:
+  `/a/b%2fc` routes exactly like `/a/b/c`, and a `:param` never captures a
+  literal `/`. This differs from `http.ServeMux`, which matches per escaped
+  segment. Proxies in front of the router should decode `%2F` consistently
+  or reject it, so their ACLs see the path the router routes on.
 - A `Tree` must not be copied after first use (it contains a mutex).
 - `Tree` registration is normally done at startup. The internal `RWMutex`
   nevertheless makes concurrent `Lookup` and `Add`/`Set` calls safe.
 - `Router` and `Group` do not synchronize registration. Build the complete
   route and middleware configuration in a single goroutine before serving
   concurrently. Once setup is complete, router serving is read-only; multiple
-  requests can share the same router safely.
+  requests can share the same router safely. The first `ServeHTTP` call closes
+  registration, so later registration calls panic with
+  `*router.ServingStateError` instead of racing the serving reads.
 
 ## Performance
 
-Go 1.27.4, AMD Ryzen 7 5825U (`go test -run=^$ -bench=. -benchmem . ./router`):
+Go 1.27.4, AMD Ryzen 7 5825U, Linux/amd64 (median of five runs,
+`go test -run=^$ -bench=. -benchmem -count=5 . ./router`, 2026-12-13):
 
 | Benchmark | Time | Allocs |
 | --- | --- | --- |
-| Static lookup, 100 routes (`Tree`) | ~72 ns/op | 0 |
+| Static lookup, 100 routes (`Tree`) | ~74 ns/op | 0 |
 | `map[string]string` lookup, 100 keys | ~10 ns/op | 0 |
-| Param route (`Tree`) | ~76 ns/op | 1 |
-| Catch-all route (`Tree`) | ~96 ns/op | 2 |
-| Backtracking (static vs param, `Tree`) | ~58 ns/op | 0 |
-| Parallel static lookup (`Tree`) | ~39 ns/op | 0 |
-| Deep static path (40 segments, `Tree`) | ~39 ns/op | 0 |
-| Walk, 100 routes (`Tree`) | ~3173 ns/op | 8 |
-| `Router.ServeHTTP` static route | ~101 ns/op | 0 |
-| `Router.ServeHTTP` param route | ~297 ns/op | 3 |
-| `Router.ServeHTTP` unclean path (`..`, `//`) | ~380 ns/op | 5 |
-| `Router.ServeHTTP` group + middleware (param) | ~307 ns/op | 3 |
-| `Router.ServeHTTP` mounted sub-router + middleware (param) | ~539 ns/op | 5 |
+| Param route (`Tree`) | ~80 ns/op | 1 |
+| Catch-all route (`Tree`) | ~106 ns/op | 2 |
+| Backtracking (static vs param, `Tree`) | ~59 ns/op | 0 |
+| Parallel static lookup (`Tree`) | ~42 ns/op | 0 |
+| Deep static path (40 segments, `Tree`) | ~43 ns/op | 0 |
+| Walk, 100 routes (`Tree`) | ~3285 ns/op | 8 |
+| `Router.ServeHTTP` static route | ~293 ns/op | 3 |
+| `Router.ServeHTTP` param route | ~517 ns/op | 7 |
+| `Router.ServeHTTP` unclean path (`..`, `//`) | ~457 ns/op | 5 |
+| `Router.ServeHTTP` group + middleware (param) | ~528 ns/op | 7 |
+| `Router.ServeHTTP` mounted sub-router + middleware (param) | ~693 ns/op | 9 |
+| `Router.ServeHTTP` not found | ~343 ns/op | 3 |
+| `Router.ServeHTTP` not found + middleware | ~506 ns/op | 5 |
+| `Router.ServeHTTP` method not allowed | ~441 ns/op | 5 |
+| `Router.ServeHTTP` automatic OPTIONS | ~524 ns/op | 5 |
 
 The tree pays a small constant cost for wildcard support and internal locking;
-a plain map remains faster when every route is static and exact. `Router` uses
-a zero-allocation fast path for static routes without middleware, while
-parameterized, middleware-wrapped, and uncleaned requests allocate for captured
-params, `req.WithContext`, and path normalization.
+a plain map remains faster when every route is static and exact. The router
+benchmarks include request/context setup costs: even a static request allocates
+in this toolchain, and parameter capture, middleware, and path normalization add
+further allocations. Re-run these benchmarks on the Go version and hardware
+used by your application before comparing absolute timings.
 
 ## Roadmap
 
@@ -482,7 +535,9 @@ params, `req.WithContext`, and path normalization.
 ```sh
 go test ./...
 go test -race ./...
-go test -run=xxx -fuzz=FuzzTryAddAndLookup -fuzztime=10s .
+go test -run=^$ -fuzz=FuzzTryAddAndLookup -fuzztime=10s .
+go test -run=^$ -fuzz=FuzzStaticEquivalence -fuzztime=10s .
+go test -run=^$ -fuzz=FuzzOptionsAndSet -fuzztime=10s .
 go vet ./...
 gofmt -l .
 ```
