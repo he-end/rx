@@ -17,7 +17,7 @@ func BenchmarkRouterStatic(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop(){
 		r.ServeHTTP(rec, req)
 	}
 }
@@ -31,7 +31,7 @@ func BenchmarkRouterParam(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		r.ServeHTTP(rec, req)
 	}
 }
@@ -45,7 +45,7 @@ func BenchmarkRouterUncleanPath(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		r.ServeHTTP(rec, req)
 	}
 }
@@ -64,7 +64,7 @@ func BenchmarkRouterGroup(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		r.ServeHTTP(rec, req)
 	}
 }
@@ -85,7 +85,7 @@ func BenchmarkRouterMount(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		mainAPI.ServeHTTP(rec, req)
 	}
 }
@@ -99,7 +99,7 @@ func BenchmarkRouterNotFound(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		r.ServeHTTP(rec, req)
 	}
 }
@@ -118,7 +118,7 @@ func BenchmarkRouterNotFoundWithMiddleware(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		r.ServeHTTP(rec, req)
 	}
 }
@@ -132,7 +132,7 @@ func BenchmarkRouterMethodNotAllowed(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		r.ServeHTTP(rec, req)
 	}
 }
@@ -147,7 +147,7 @@ func BenchmarkRouterAutoOptions(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		r.ServeHTTP(rec, req)
 	}
 }
