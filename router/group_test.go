@@ -687,8 +687,10 @@ func TestNewGroupAndAddGroup(t *testing.T) {
 		t.Fatalf("POST /v1/users order = %v, want %s", order, want)
 	}
 
-	// Non-standalone group passed to AddGroup must panic.
-	bound := mainRouter.Group("/bound")
+	// Non-standalone group passed to AddGroup must panic. (Created from a
+	// fresh router: mainRouter has already served above, so its registration
+	// is closed.)
+	bound := router.New().Group("/bound")
 	expectPanic(t, func() {
 		router.New().AddGroup(bound)
 	})

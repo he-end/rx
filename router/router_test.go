@@ -125,8 +125,11 @@ func TestHeadFallback(t *testing.T) {
 		t.Fatalf("HEAD fallback header = %q, want %q", got, "kept")
 	}
 
-	r.HEAD("/a", writeString("head"))
-	rec = do(r, "HEAD", "/a")
+	// Explicit HEAD on a fresh router (registration on r is closed now that
+	// it has served above).
+	explicit := router.New()
+	explicit.HEAD("/a", writeString("head"))
+	rec = do(explicit, "HEAD", "/a")
 	if rec.Body.String() != "head" {
 		t.Fatalf("explicit HEAD = %q", rec.Body.String())
 	}
@@ -580,6 +583,100 @@ func expectPanic(t *testing.T, fn func()) {
 	fn()
 }
 
+func expectServingStateError(t *testing.T, wantOp string, fn func()) {
+	t.Helper()
+	defer func() {
+		rec := recover()
+		if rec == nil {
+			t.Fatal("expected panic with *router.ServingStateError")
+		}
+		err, ok := rec.(*router.ServingStateError)
+		if !ok {
+			t.Fatalf("panic = %T(%v), want *router.ServingStateError", rec, rec)
+		}
+		if err.Op != wantOp {
+			t.Fatalf("ServingStateError.Op = %q, want %q", err.Op, wantOp)
+		}
+	}()
+	fn()
+}
+
+func TestRegistrationAfterServingPanics(t *testing.T) {
+	noopMW := func(next http.Handler) http.Handler { return next }
+
+	t.Run("direct router", func(t *testing.T) {
+		r := router.New()
+		r.GET("/health", writeString("ok"))
+		api := r.Group("/api")
+
+		if rec := do(r, http.MethodGet, "/health"); rec.Code != 200 {
+			t.Fatalf("setup-serving GET /health = %d, want 200", rec.Code)
+		}
+
+		expectServingStateError(t, "Handle", func() { r.GET("/late", writeString("late")) })
+		expectServingStateError(t, "Use", func() { r.Use(noopMW) })
+		expectServingStateError(t, "Group", func() { r.Group("/late") })
+		expectServingStateError(t, "Handle", func() { api.GET("/late", writeString("late")) })
+		expectServingStateError(t, "Use", func() { api.Use(noopMW) })
+
+		// The panics are ordinary recoverable panics at the call site, and
+		// nothing was mutated: existing routes still serve, late ones 404.
+		if rec := do(r, http.MethodGet, "/health"); rec.Code != 200 {
+			t.Fatalf("GET /health after rejected registrations = %d, want 200", rec.Code)
+		}
+		if rec := do(r, http.MethodGet, "/late"); rec.Code != http.StatusNotFound {
+			t.Fatalf("GET /late = %d, want 404 (registration after serving mutated state)", rec.Code)
+		}
+		if rec := do(r, http.MethodGet, "/api/late"); rec.Code != http.StatusNotFound {
+			t.Fatalf("GET /api/late = %d, want 404 (group registration after serving mutated state)", rec.Code)
+		}
+	})
+
+	t.Run("mounted sub-router", func(t *testing.T) {
+		root := router.New()
+		sub := router.New()
+		root.Mount("/api", sub)
+		sub.GET("/before", writeString("before"))
+
+		if rec := do(root, http.MethodGet, "/api/before"); rec.Code != 200 {
+			t.Fatalf("setup-serving GET /api/before = %d, want 200", rec.Code)
+		}
+
+		// sub itself never entered ServeHTTP, but registration through it
+		// would mutate the serving root's tables, so it must panic before
+		// mutating sub either.
+		expectServingStateError(t, "Handle", func() { sub.GET("/late", writeString("late")) })
+		expectServingStateError(t, "Use", func() { sub.Use(noopMW) })
+
+		if rec := do(root, http.MethodGet, "/api/late"); rec.Code != http.StatusNotFound {
+			t.Fatalf("root GET /api/late = %d, want 404", rec.Code)
+		}
+		if rec := do(sub, http.MethodGet, "/late"); rec.Code != http.StatusNotFound {
+			t.Fatalf("sub GET /late = %d, want 404 (partial registration on sub)", rec.Code)
+		}
+		if rec := do(root, http.MethodGet, "/api/before"); rec.Code != 200 {
+			t.Fatalf("root GET /api/before = %d, want 200 after rejected registrations", rec.Code)
+		}
+	})
+
+	t.Run("mount after serving", func(t *testing.T) {
+		root := router.New()
+		root.GET("/health", writeString("ok"))
+		api := root.Group("/v1")
+		if rec := do(root, http.MethodGet, "/health"); rec.Code != 200 {
+			t.Fatalf("setup-serving GET /health = %d, want 200", rec.Code)
+		}
+
+		sub := router.New()
+		sub.GET("/ping", writeString("pong"))
+		expectServingStateError(t, "Mount", func() { api.Mount(sub) })
+
+		if rec := do(root, http.MethodGet, "/v1/ping"); rec.Code != http.StatusNotFound {
+			t.Fatalf("root GET /v1/ping = %d, want 404 (mount wired after serving)", rec.Code)
+		}
+	})
+}
+
 func TestZeroValueRouter(t *testing.T) {
 	var r router.Router
 	r.GET("/a/:id", func(w http.ResponseWriter, req *http.Request) {
@@ -967,6 +1064,7 @@ func TestWorstCase405AndOptions(t *testing.T) {
 func TestCloneContextAndAsyncSafety(t *testing.T) {
 	r := router.New()
 	done := make(chan string, 1)
+	var capturedCtx context.Context
 
 	r.GET("/jobs/:id/:kind", func(w http.ResponseWriter, req *http.Request) {
 		cloned := router.CloneContext(req.Context())
@@ -976,6 +1074,12 @@ func TestCloneContextAndAsyncSafety(t *testing.T) {
 			done <- fmt.Sprintf("%s|%s|%s", pat, p.Get("id"), p.Get("kind"))
 		}(cloned)
 		w.WriteHeader(http.StatusAccepted)
+	})
+	r.GET("/async/:id", func(w http.ResponseWriter, req *http.Request) {
+		if capturedCtx == nil {
+			capturedCtx = router.DetachContext(req.Context())
+		}
+		w.WriteHeader(http.StatusOK)
 	})
 
 	rec := do(r, http.MethodGet, "/jobs/42/export")
@@ -1017,14 +1121,6 @@ func TestCloneContextAndAsyncSafety(t *testing.T) {
 	}
 
 	// DetachContext must survive parent cancellation and subsequent pooled ServeHTTP calls.
-	var capturedCtx context.Context
-	r.GET("/async/:id", func(w http.ResponseWriter, req *http.Request) {
-		if capturedCtx == nil {
-			capturedCtx = router.DetachContext(req.Context())
-		}
-		w.WriteHeader(http.StatusOK)
-	})
-
 	parentCtx, cancel := context.WithCancel(context.Background())
 	req := httptest.NewRequest(http.MethodGet, "/async/first", nil).WithContext(parentCtx)
 	rec = httptest.NewRecorder()
