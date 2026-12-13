@@ -494,29 +494,9 @@ mainAPI.Group("/v1").AddGroup(admin)
 
 ## Performance
 
-Go 1.27.4, AMD Ryzen 7 5825U, Linux/amd64 (median of five runs,
-`go test -run=^$ -bench=. -benchmem -count=5 . ./router`, 2026-12-13):
-
-| Benchmark | Time | Allocs |
-| --- | --- | --- |
-| Static lookup, 100 routes (`Tree`) | ~74 ns/op | 0 |
-| `map[string]string` lookup, 100 keys | ~10 ns/op | 0 |
-| Param route (`Tree`) | ~80 ns/op | 1 |
-| Catch-all route (`Tree`) | ~106 ns/op | 2 |
-| Backtracking (static vs param, `Tree`) | ~59 ns/op | 0 |
-| Parallel static lookup (`Tree`) | ~42 ns/op | 0 |
-| Deep static path (40 segments, `Tree`) | ~43 ns/op | 0 |
-| Walk, 100 routes (`Tree`) | ~3285 ns/op | 8 |
-| `Router.ServeHTTP` static route | ~293 ns/op | 3 |
-| `Router.ServeHTTP` param route | ~517 ns/op | 7 |
-| `Router.ServeHTTP` unclean path (`..`, `//`) | ~457 ns/op | 5 |
-| `Router.ServeHTTP` group + middleware (param) | ~528 ns/op | 7 |
-| `Router.ServeHTTP` mounted sub-router + middleware (param) | ~693 ns/op | 9 |
-| `Router.ServeHTTP` not found | ~343 ns/op | 3 |
-| `Router.ServeHTTP` not found + middleware | ~506 ns/op | 5 |
-| `Router.ServeHTTP` method not allowed | ~441 ns/op | 5 |
-| `Router.ServeHTTP` automatic OPTIONS | ~524 ns/op | 5 |
-
+```bash
+go test -run=^$ -bench=. -benchmem -count=5 . ./router
+```
 The tree pays a small constant cost for wildcard support and internal locking;
 a plain map remains faster when every route is static and exact. The router
 benchmarks include request/context setup costs: even a static request allocates
