@@ -148,7 +148,9 @@ func (t *Tree[T]) LookupInto(path string, dst *Params) (Match[T], bool) {
 }
 
 // Walk calls fn for every registered pattern and value in the tree.
-// Iteration stops early if fn returns false.
+// Iteration stops early if fn returns false. Walk collects the entries first
+// and calls fn after releasing the tree lock, so fn may call Lookup, Add, or
+// Set on a locking tree. Patterns added during the walk are not visited.
 func (t *Tree[T]) Walk(fn func(pattern string, value T) bool) {
 	if fn == nil {
 		return

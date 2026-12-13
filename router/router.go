@@ -25,8 +25,8 @@
 //	http.ListenAndServe(":8080", r) // requests may then be served concurrently
 //
 // Do not call Handle, Use, Group registration methods, or Mount while requests
-// are being served. The first ServeHTTP call closes registration: any later
-// registration call — on the router or on a sub-router mounted onto it —
+// are being served. The first ServeHTTP call closes registration. Any later
+// registration call, on the router itself or on a sub-router mounted onto it,
 // panics with *ServingStateError before mutating anything, instead of racing
 // the reads ServeHTTP performs on the route tables.
 //
@@ -213,10 +213,10 @@ func WithoutHeadFallback() Option {
 
 // WithoutPathCleaning disables automatic cleaning of request URL paths
 // (such as resolving ".", "..", and "//") before route matching. Routing then
-// uses the raw path: empty segments are matched literally, or rejected by the
-// tree and handled by a catch-all/404, and the trailing-slash redirect never
-// collapses "//". Paths containing ASCII control characters or backslashes are
-// still rejected with 400 Bad Request.
+// matches the decoded path without cleaning. Empty segments are matched
+// literally, or rejected by the tree and handled by a catch-all/404, and the
+// trailing-slash redirect never collapses "//". Paths containing ASCII
+// control characters or backslashes are still rejected with 400 Bad Request.
 func WithoutPathCleaning() Option {
 	return func(r *Router) {
 		r.disablePathCleaning = true
@@ -255,9 +255,9 @@ func New(opts ...Option) *Router {
 // runs for 404, 405, and automatic OPTIONS responses; PathValue and Params are
 // empty for those unmatched responses. Path-cleaning redirects,
 // trailing-slash redirects, and unsafe-path rejections happen before the chain
-// and do not run middleware. Call Use
-// sequentially during setup, before serving concurrent requests; registration
-// is not thread-safe.
+// and do not run middleware. Call Use sequentially during setup, before
+// serving starts. Registration is not thread-safe, and Use panics with
+// *ServingStateError after the first ServeHTTP call.
 func (r *Router) Use(mw ...Middleware) {
 	r.assertRegistrationOpen("Use")
 	for _, f := range mw {
@@ -332,8 +332,8 @@ func (r *Router) mountOptionConflicts(sub *Router) []string {
 
 // sameHandler reports whether a and b configure the same handler. Comparable
 // handler values (pointer receivers, comparable struct values) are compared
-// by equality. Func, map, and slice handlers — which reflect cannot compare
-// with == — are compared by their reflect pointer (the function entry point
+// by equality. Func, map, and slice handlers, which reflect cannot compare
+// with ==, are compared by their reflect pointer (the function entry point
 // for closures), so two distinct closures over the same function may be
 // reported equal and a conflict missed; that direction is harmless. Any other
 // uncomparable handler value is reported as different rather than panicking
@@ -631,7 +631,8 @@ func (r *Router) canRegisterRoutes(routes []mountedRoute) error {
 	return nil
 }
 
-// HandleFunc registers h for method and pattern.
+// HandleFunc registers h for method and pattern. See Handle for the panic
+// conditions.
 func (r *Router) HandleFunc(method, pattern string, h http.HandlerFunc) {
 	if h == nil {
 		panic(fmt.Sprintf("router: nil handler for %s %s", method, pattern))
@@ -675,8 +676,10 @@ func (r *Router) OPTIONS(pattern string, h http.HandlerFunc) {
 }
 
 // Group creates a route group sharing prefix and optional middleware. Prefixes
-// must be empty or valid absolute path patterns; invalid prefixes panic at
-// creation time. Pass an empty prefix ("") for a middleware-only group.
+// must be empty or valid absolute path patterns. Invalid prefixes panic at
+// creation time. A prefix that ends in a catch-all segment, such as
+// `/api/*rest`, is invalid. Pass an empty prefix ("") for a middleware-only
+// group.
 func (r *Router) Group(prefix string, mw ...Middleware) *Group {
 	return (&Group{router: r}).Group(prefix, mw...)
 }
@@ -691,18 +694,21 @@ func (r *Router) With(mw ...Middleware) *Group {
 // post-routing. Mounting a sub-router whose explicitly configured options
 // conflict with r's panics with *MountOptionError; see Group.Mount. Mounting the
 // same sub-router at the same prefix twice panics with *DuplicateMountError.
-// Mount sequentially during setup in one goroutine, before serving concurrent
-// requests; mounting is not thread-safe.
+// Mount sequentially during setup in one goroutine, before serving starts.
+// Mounting is not thread-safe, and Mount panics with *ServingStateError after
+// the first ServeHTTP call.
 func (r *Router) Mount(prefix string, sub *Router) {
 	r.Group(prefix).Mount(sub)
 }
 
-// AddGroup mounts each standalone group (created with NewGroup) onto r.
+// AddGroup mounts each standalone group (created with NewGroup) onto r. It
+// panics with *ServingStateError after serving has started.
 func (r *Router) AddGroup(groups ...*Group) {
 	r.Group("").AddGroup(groups...)
 }
 
-// AddRoutes registers each route in routes onto r.
+// AddRoutes registers each route in routes onto r. It panics when a route
+// cannot be registered and with *ServingStateError after serving has started.
 func (r *Router) AddRoutes(routes ...Route) {
 	registerRoutes(routes, r.Handle)
 }
@@ -713,6 +719,10 @@ func (r *Router) AddRoutes(routes ...Route) {
 // setup is safe. The first ServeHTTP call closes registration: later Handle,
 // Use, Group, and Mount calls panic with *ServingStateError instead of racing
 // the reads performed here.
+//
+// For a HEAD request served by a GET handler, ServeHTTP discards body writes
+// and delegates http.Flusher, io.ReaderFrom, http.Hijacker, and http.Pusher to
+// the underlying writer.
 //
 // When path cleaning is enabled (the default), a request whose URL path is not
 // canonical (for example "/public/../admin" or "//admin") is answered with a
@@ -849,7 +859,7 @@ func (r *Router) serve(w http.ResponseWriter, req *http.Request, m rx.Match[http
 // It also implements http.Flusher, io.ReaderFrom, http.Hijacker, and
 // http.Pusher by delegating to the underlying writer (or discarding, for
 // ReadFrom), so handlers and middleware that type-assert those optional
-// interfaces directly — not only via http.ResponseController — observe the
+// interfaces directly, not only via http.ResponseController, observe the
 // same behavior as with an explicit HEAD handler under net/http.
 type headResponseWriter struct {
 	http.ResponseWriter

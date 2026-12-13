@@ -57,7 +57,7 @@ func (e *MountOptionError) Error() string {
 }
 
 // ServingStateError reports a registration call (Handle, Use, Group, or Mount)
-// made after the router — or a router it is mounted onto — has entered
+// made after the router, or a router it is mounted onto, has entered
 // ServeHTTP. Registration is a setup-phase operation that mutates route
 // tables and middleware chains which ServeHTTP reads without locking, so
 // registering after serving started would race those reads; instead of

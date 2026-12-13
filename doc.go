@@ -2,7 +2,7 @@
 // (radix/trie) and resolves them with httprouter-style wildcards.
 //
 // A Tree maps pattern strings to values of an arbitrary type T, so it can
-// replace a plain 'map [ string ] any' route table while still supporting dynamic
+// replace a plain "map [ string ] any" route table while still supporting dynamic
 // segments:
 //
 //	tree := rx.New[any]()
@@ -34,21 +34,21 @@
 // verbatim ("/files/a/" yields name == "/a/"). Empty path segments ("//",
 // "/a//") are matched literally rather than collapsed. Canonicalizing a
 // request URI (dot segments, duplicate slashes, trailing-slash redirects) is
-// the HTTP layer's job; package router implements it.
+// the HTTP layer's job; the `router` package implements it.
 //
 // By default, Tree is safe for concurrent use: registration methods (Add,
 // TryAdd, Set, TrySet) synchronize with each other and with lookups. Multiple
 // Lookup calls can run in parallel. This is useful when a tree may be updated
 // while other goroutines read it:
 //
-//	tree := New[string]() // locking is enabled by default
+//	tree := rx.New[string]() // locking is enabled by default
 //	tree.Add("/ready", "ok")
 //	// Concurrent Lookup and Add/Set calls are safe on this tree.
 //
 // For a tree that is configured once and only read afterward, pass
 // [WithoutLocking] to avoid the internal RWMutex on every operation:
 //
-//	tree := New[string](WithoutLocking())
+//	tree := rx.New[string](rx.WithoutLocking())
 //	tree.Add("/ready", "ok") // finish all registration before serving
 //	value, ok := tree.Lookup("/ready")
 //
@@ -59,12 +59,11 @@
 // mutates the tree.
 // The zero value is ready to use and behaves like New with no options.
 //
-// # ParamsFromContext returns the route parameters associated with ctx.
-//
-// ## WARNING:
-//
-// The returned Params is backed by a pooled buffer that is recycled
-// as soon as ServeHTTP returns. Do NOT retain the returned Params or ctx
-// across goroutines after the HTTP handler finishes; call params.Clone()
-// or CloneContext(ctx) before spawning background work.
+// Params that the router package stores in a request context are backed by
+// pooled storage. The router recycles that storage as soon as ServeHTTP
+// returns. Do not retain the returned Params, its List slice, or the context
+// for a goroutine that may outlive the handler. Copy the values you need
+// first, for example with Params.Clone. Or call router.DetachContext (also
+// available as router.CloneContext) while handling the request and pass the
+// returned context to the goroutine.
 package rx

@@ -24,7 +24,8 @@ type Route struct {
 // Group middleware is snapshotted when a route is registered, a sub-group is
 // created, or a router is mounted. Once any of those happens, calling Use on
 // the same group panics with *GroupStateError instead of silently leaving some
-// routes with a different middleware chain.
+// routes with a different middleware chain. Registration on the group also
+// panics with *ServingStateError after the owning router has started serving.
 type Group struct {
 	router     *Router
 	standalone *Router
@@ -35,7 +36,8 @@ type Group struct {
 
 // NewGroup creates a standalone route group that can be populated with routes
 // and attached to a Router or another Group via AddGroup. A non-empty prefix
-// must be an absolute path pattern; invalid prefixes panic at creation time.
+// must be an absolute path pattern. Invalid prefixes panic at creation time.
+// A prefix that ends in a catch-all segment, such as `/api/*rest`, is invalid.
 func NewGroup(prefix string, mw ...Middleware) *Group {
 	r := New()
 	g := r.Group(prefix, mw...)
@@ -45,7 +47,8 @@ func NewGroup(prefix string, mw ...Middleware) *Group {
 
 // Group creates a sub-group by joining prefix onto g's prefix and copying g's
 // middleware followed by mw. A non-empty prefix must be an absolute path
-// pattern; invalid prefixes panic at creation time. Creating a sub-group seals
+// pattern. Invalid prefixes panic at creation time. A prefix that ends in a
+// catch-all segment is also invalid. Creating a sub-group seals
 // g, because the child snapshots the current middleware and later Use calls on
 // g would not reach it.
 func (g *Group) Group(prefix string, mw ...Middleware) *Group {
@@ -102,8 +105,9 @@ func (g *Group) With(mw ...Middleware) *Group {
 
 // Use appends middleware to g for routes and sub-groups registered afterward.
 // It must be called before registering any route, creating a sub-group, or
-// mounting a router on g; otherwise it panics with *GroupStateError. Use with
-// no non-nil middleware is a no-op and does not panic.
+// mounting a router on g; otherwise it panics with *GroupStateError. It also
+// panics with *ServingStateError after the owning router has started serving.
+// Use with no non-nil middleware is a no-op and does not panic.
 //
 // Call it sequentially during setup before serving concurrent requests;
 // registration is not thread-safe.
@@ -136,6 +140,9 @@ func (g *Group) seal(reason string) {
 }
 
 // Handle registers h for method and pattern under g's prefix and middleware.
+// It panics when the method is invalid, h is nil, the pattern cannot be
+// registered, or serving has started on the owning router
+// (*ServingStateError).
 func (g *Group) Handle(method, pattern string, h http.Handler) {
 	if g == nil || g.router == nil {
 		panic("router: nil group router")
@@ -157,7 +164,8 @@ func (g *Group) register(method, pattern string, h http.Handler) {
 	g.seal("registering a route")
 }
 
-// HandleFunc registers h for method and pattern under g's prefix and middleware.
+// HandleFunc registers h for method and pattern under g's prefix and
+// middleware. See Handle for the panic conditions.
 func (g *Group) HandleFunc(method, pattern string, h http.HandlerFunc) {
 	if h == nil {
 		panic(fmt.Sprintf("router: nil handler for %s %s", method, pattern))
@@ -201,6 +209,8 @@ func (g *Group) OPTIONS(pattern string, h http.HandlerFunc) {
 }
 
 // AddRoutes registers each route in routes under g's prefix and middleware.
+// It panics when a route cannot be registered and with *ServingStateError
+// after serving has started.
 func (g *Group) AddRoutes(routes ...Route) {
 	if g == nil || g.router == nil {
 		panic("router: nil group router")
@@ -208,7 +218,8 @@ func (g *Group) AddRoutes(routes ...Route) {
 	registerRoutes(routes, g.Handle)
 }
 
-// AddGroup mounts each standalone group (created with NewGroup) onto g.
+// AddGroup mounts each standalone group (created with NewGroup) onto g. It
+// panics with *ServingStateError after serving has started.
 func (g *Group) AddGroup(groups ...*Group) {
 	if g == nil || g.router == nil {
 		panic("router: nil group router")
@@ -246,7 +257,9 @@ type mountedRoute struct {
 // Mounting the same sub-router at the same prefix twice panics with
 // *DuplicateMountError. Mounting a router onto its own group (self-mount) is
 // treated as a one-time snapshot: routes registered on the router after the
-// self-mount are not propagated.
+// self-mount are not propagated. Mounting after the owning router, or after
+// sub, has started serving panics with *ServingStateError before anything is
+// attached.
 //
 // Mount is not thread-safe; call it sequentially during setup in one goroutine
 // before serving concurrent requests.
