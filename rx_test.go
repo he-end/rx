@@ -7,7 +7,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/he-end/rx"
+	"github.com/yaudahsi/rx"
 )
 
 func mustAdd[T any](t *testing.T, tr *rx.Tree[T], pattern string, v T) {

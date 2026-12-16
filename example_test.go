@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/he-end/rx"
+	"github.com/yaudahsi/rx"
 )
 
 func ExampleTree() {

@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 
-	"github.com/he-end/rx/router"
+	"github.com/yaudahsi/rx/router"
 )
 
 func ExampleRouter() {

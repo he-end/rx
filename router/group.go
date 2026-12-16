@@ -6,7 +6,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/he-end/rx"
+	"github.com/yaudahsi/rx"
 )
 
 // Route describes a single route registration for AddRoutes.

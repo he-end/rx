@@ -5,7 +5,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/he-end/rx/router"
+	"github.com/yaudahsi/rx/router"
 )
 
 func BenchmarkRouterStatic(b *testing.B) {
@@ -17,7 +17,7 @@ func BenchmarkRouterStatic(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
-	for b.Loop(){
+	for b.Loop() {
 		r.ServeHTTP(rec, req)
 	}
 }
